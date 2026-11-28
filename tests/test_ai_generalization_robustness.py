@@ -106,17 +106,18 @@ def test_calibrated_tfidf_adapter_offline_inference_and_gating(monkeypatch):
 
     from plagiarism_detector.ai_detection.analysis import analyze_document_ai_research
 
-    # 1. Short text (< 20 words) is gated and marked UNANALYZED / INSUFFICIENT_LENGTH
+    # 1. Short text is excluded during paragraph reconstruction.
     short_text = "هذا نص قصير جدا لا يكفي للفحص الإحصائي الدقيق."
     res_short = analyze_document_ai_research(short_text, model_variant='tfidf_calibrated')
     assert res_short["status"] == "unavailable"
     assert res_short["reason"] == "insufficient_evidence"
     assert res_short["estimated_ai_percentage"] is None
     assert res_short["paragraphs"][0]["classification"] == "UNANALYZED"
-    assert res_short["paragraphs"][0]["status"] == "INSUFFICIENT_LENGTH"
+    assert res_short["paragraphs"][0]["status"] == "EXCLUDED"
+    assert res_short["paragraphs"][0]["exclusion_reason"] == "insufficient_length"
     assert res_short["paragraphs"][0]["ai_probability"] is None
 
-    # 2. Long authentic human academic paragraph has 0% AI
+    # 2. A longer paragraph is eligible for inference.
     human_text = (
         "تعد البلاغة العربية من أعظم الفنون التي اعتنى بها علماء اللسان منذ العصر العباسي الأول "
         "حيث اهتم عبد القاهر الجرجاني في دلائل الإعجاز بنظرية النظم وأثرها في تماسك التراكيب ودلالات المعاني "
@@ -126,5 +127,5 @@ def test_calibrated_tfidf_adapter_offline_inference_and_gating(monkeypatch):
     assert res_human["status"] == "completed"
     assert res_human["model"] == "TF-IDF-LinearSVC-Calibrated-Offline"
     assert res_human["estimated_ai_percentage"] == 0.0
-    assert res_human["paragraphs"][0]["classification"] == "HUMAN"
+    assert res_human["paragraphs"][0]["classification"] == "NO_ELEVATED_AI_SIGNAL"
     assert res_human["paragraphs"][0]["ai_probability"] < 0.25

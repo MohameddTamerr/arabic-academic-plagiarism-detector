@@ -43,13 +43,14 @@ def test_strong_multilingual_passage_level_paraphrase_is_allowed():
     )
 
 
-def test_strong_arabic_rewording_clears_balanced_semantic_gate():
-    assert accept_semantic_paraphrase(
-        "تعتمد التنمية المستدامة على تحقيق التوازن بين النمو الاقتصادي وحماية البيئة والعدالة الاجتماعية",
-        "لا تتحقق الاستدامة إلا بالجمع بين ازدهار الاقتصاد وصون الموارد الطبيعية وضمان الإنصاف المجتمعي",
-        score=0.81,
-        configured_threshold=0.80,
-    )
+def test_strong_arabic_rewording_respects_the_semantic_evidence_floor(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, 'SEMANTIC_MODEL_MIN_SCORE', 0.84)
+    query = "تعتمد التنمية المستدامة على تحقيق التوازن بين النمو الاقتصادي وحماية البيئة والعدالة الاجتماعية"
+    source = "لا تتحقق الاستدامة إلا بالجمع بين ازدهار الاقتصاد وصون الموارد الطبيعية وضمان الإنصاف المجتمعي"
+    assert not accept_semantic_paraphrase(query, source, score=0.81, configured_threshold=0.80)
+    assert accept_semantic_paraphrase(query, source, score=0.88, configured_threshold=0.87)
 
 
 def test_borderline_topic_similarity_stays_below_balanced_semantic_gate():

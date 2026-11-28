@@ -15,23 +15,33 @@ End-to-End Academic Correctness & Mixed PDF + DOCX Combined Thesis Tests (Task 1
 import os
 import io
 import uuid
+from hashlib import sha256
 import pytest
 from pathlib import Path
 from unittest.mock import patch
 
+import config
 from app import create_app
-from app.repositories import batch_repo, report_repo
+from app.repositories import base_repo, batch_repo, report_repo
 from app.services.scan_service import _execute_thesis_pipeline
 from app.services import job_queue_service
 from plagiarism_detector.citations.academic_sections import DEFAULT_EXCLUSIONS, classify_pages
 
 
 @pytest.fixture
-def app_client():
-    app = create_app()
-    app.config['TESTING'] = True
-    with app.test_client() as client:
-        yield client
+def app_client(tmp_path, monkeypatch):
+    original_database_url = config.DATABASE_URL
+    database_path = tmp_path / 'thesis-tests.db'
+    with monkeypatch.context() as isolated:
+        isolated.setattr(config, 'DEFAULT_SQLITE_PATH', database_path)
+        base_repo.rebind_engine(f'sqlite:///{database_path.as_posix()}')
+        try:
+            app = create_app()
+            app.config['TESTING'] = True
+            with app.test_client() as client:
+                yield client
+        finally:
+            base_repo.rebind_engine(original_database_url)
 
 
 def _create_arabic_pdf(path: Path, pages_content: list[str]) -> Path:
@@ -214,7 +224,7 @@ def test_mixed_thesis_pipeline_and_section_exclusions(app_client, realistic_thes
             file_type=entry['file_type'],
             file_size_bytes=os.path.getsize(entry['path']),
             file_order=idx,
-            file_hash=f"hash_{idx}",
+            file_hash=sha256(Path(entry['path']).read_bytes()).hexdigest(),
             storage_status="verified"
         )
 
