@@ -17,7 +17,6 @@ from app.security.authorization import (
     require_authenticated, require_permission, get_authenticated_user, has_permission
 )
 from app.errors.error_codes import ErrorCode
-from plagiarism_detector.reporting.report_builder import trigger_async_index_rebuild
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +83,9 @@ def get_job_endpoint(job_id: str):
             'message': 'غير مصرح لك باستعراض هذه المهمة.'
         }), 403
 
+    if isinstance(job.get('result'), dict):
+        from app.routes.scan_routes import restrict_experimental_result
+        job['result'] = restrict_experimental_result(job['result'], user)
     return jsonify({
         'success': True,
         'job': job
@@ -195,6 +197,8 @@ def trigger_index_rebuild_endpoint():
     actor = user.get('username', 'admin') if user else 'admin'
     data = request.get_json(silent=True) or {}
     corpus_version = data.get('corpus_version')
+
+    from plagiarism_detector.reporting.report_builder import trigger_async_index_rebuild
 
     job_id = trigger_async_index_rebuild(target_corpus_version=corpus_version, requested_by=actor)
 

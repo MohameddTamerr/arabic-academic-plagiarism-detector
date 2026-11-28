@@ -39,7 +39,7 @@ from tests.evaluation.reviewer_tool import add_review, adjudicate_sample, log_mi
 
 def test_version_registry_rc2():
     """Verify RC2 version constants in app/versioning.py."""
-    assert versioning.APPLICATION_VERSION == "2.5.0"
+    assert versioning.APPLICATION_VERSION == "1.0.0"
     assert versioning.ENGINE_VERSION == "1.3.0"
     assert versioning.DETECTOR_VERSION == "shingle-jaccard-tfidf-dual-1.3"
     assert versioning.CITATION_ENGINE_VERSION == "citation-detector-refined-1.3"
@@ -211,7 +211,7 @@ def test_report_version_snapshot_integrity():
     raw_text = "هذا نص أكاديمي تجريبي لفحص تضمين بيانات الإصدارات."
     report = analyze_academic_document(raw_text)
 
-    assert report['application_version'] == "2.5.0"
+    assert report['application_version'] == "1.0.0"
     assert report['engine_version'] == "1.3.0"
     assert report['detector_version'] == "shingle-jaccard-tfidf-dual-1.3"
     assert report['citation_engine_version'] == "citation-detector-refined-1.3"

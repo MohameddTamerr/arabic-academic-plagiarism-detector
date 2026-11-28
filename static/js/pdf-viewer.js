@@ -1,22 +1,128 @@
 /* Offline viewer: bundled application controls and local PyMuPDF page images. */
 let pdfView = {base: '', page: 1, count: 0, scale: 1, request: 0, highlights: [], currentHighlight: null, evidenceIndex: [], evidencePosition: -1, evidenceIndexLoaded: false, highlightFilters: {all: true, copied: true, paraphrased: true, cited: true}};
+let pdfViewBeforeModal = null;
 let pdfHighlights = {};  // Cache highlights per page
-let inlinePdfLoadController = null;
-let inlinePdfLoadSequence = 0;
-let inlinePdfObjectUrl = null;
+const pdfPageCache = new Map();
+const pdfImageLoads = new WeakMap();
+let pdfCacheBytes = 0;
+const maxPdfCacheBytes = 24 * 1024 * 1024;
+
+function pdfPageUrl(base, query, page) {
+    return base + '/page' + (query ? query + '&' : '?') + 'page=' + page;
+}
+
+async function fetchPdfPage(url, signal, prefetch = false, reload = false) {
+    if (pdfPageCache.has(url)) {
+        const blob = pdfPageCache.get(url);
+        pdfPageCache.delete(url);
+        pdfPageCache.set(url, blob);
+        return blob;
+    }
+    const response = await fetch(url, {
+        signal,
+        priority: prefetch ? 'low' : 'high',
+        cache: reload ? 'reload' : 'default',
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const blob = await response.blob();
+    if (!blob.type.startsWith('image/')) throw new Error('تعذر قراءة صورة الصفحة');
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (blob.size <= maxPdfCacheBytes) {
+        pdfCacheBytes -= pdfPageCache.get(url)?.size || 0;
+        pdfPageCache.delete(url);
+        pdfPageCache.set(url, blob);
+        pdfCacheBytes += blob.size;
+        while (pdfPageCache.size > 12 || pdfCacheBytes > maxPdfCacheBytes) {
+            const oldest = pdfPageCache.keys().next().value;
+            pdfCacheBytes -= pdfPageCache.get(oldest).size;
+            pdfPageCache.delete(oldest);
+        }
+    }
+    return blob;
+}
+
+function cancelPdfImage(image) {
+    pdfImageLoads.get(image)?.controller.abort();
+}
+
+function clearPdfPageCache() {
+    pdfPageCache.clear();
+    pdfCacheBytes = 0;
+}
+
+async function displayPdfImage(image, base, query, page, count) {
+    const url = pdfPageUrl(base, query, page);
+    const existing = pdfImageLoads.get(image);
+    if (existing?.url === url && !existing.controller.signal.aborted) return existing.ready;
+
+    cancelPdfImage(image);
+    const controller = new AbortController();
+    const {signal} = controller;
+    const load = {url, controller};
+    pdfImageLoads.set(image, load);
+    load.ready = (async () => {
+        try {
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    const blob = await fetchPdfPage(url, signal, false, attempt > 0);
+                    if (signal.aborted) return false;
+                    const objectUrl = URL.createObjectURL(blob);
+                    try {
+                        image.src = objectUrl;
+                        await image.decode();
+                    } catch (error) {
+                        if (!signal.aborted) {
+                            pdfCacheBytes -= pdfPageCache.get(url)?.size || 0;
+                            pdfPageCache.delete(url);
+                        }
+                        throw error;
+                    } finally {
+                        URL.revokeObjectURL(objectUrl);
+                    }
+                    break;
+                } catch (error) {
+                    if (signal.aborted) return false;
+                    if (attempt === 2) throw error;
+                    await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+                    if (signal.aborted) return false;
+                }
+            }
+            if (signal.aborted) return false;
+            (async () => {
+                for (const nearby of [page + 1, page - 1]) {
+                    if (signal.aborted) break;
+                    if (nearby >= 1 && nearby <= count) {
+                        try { await fetchPdfPage(pdfPageUrl(base, query, nearby), signal, true); }
+                        catch (_) { /* Adjacent pages can still be requested on demand. */ }
+                    }
+                }
+            })();
+            return true;
+        } catch (error) {
+            if (pdfImageLoads.get(image) === load) pdfImageLoads.delete(image);
+            throw error;
+        }
+    })();
+    return load.ready;
+}
 
 async function openInternalPdf(kind, id, page = 1, fileIndex = null, targetEvidenceId = null) {
     const request = ++pdfView.request;
     const query = fileIndex == null ? '' : '?file_index=' + encodeURIComponent(fileIndex);
     const base = '/api/pdf/' + kind + '/' + encodeURIComponent(id);
     try {
-        const response = await fetch(base + '/info' + query);
+        const response = await fetch(base + '/info' + (query ? query + '&' : '?') + 'count_only=1');
         const info = await response.json();
         if (!response.ok) throw new Error(getErrorMessage(info, 'ملف PDF غير متاح'));
         if (request !== pdfView.request) return;
-        pdfView = {base, query, page: Math.max(1, Math.min(Number(page) || 1, info.page_count)), count: info.page_count, scale: 1, request, highlights: [], currentHighlight: null, evidenceIndex: [], evidencePosition: -1, evidenceIndexLoaded: false, highlightFilters: {all: true, copied: true, paraphrased: true, cited: true}, targetEvidenceId};
+        const modal = document.getElementById('internal-pdf-modal');
+        if (modal.style.display !== 'flex') pdfViewBeforeModal = {view: pdfView, highlights: pdfHighlights};
+        const range = kind === 'report' && _currentReportData?.id === id
+            ? _currentReportData.file_page_ranges?.find(item => item.file_index === fileIndex) : null;
+        pdfView = {base, query, range, page: Math.max(1, Math.min(Number(page) || 1, info.page_count)), count: info.page_count, scale: 1, request, highlights: [], currentHighlight: null, evidenceIndex: [], evidencePosition: -1, evidenceIndexLoaded: false, highlightFilters: {all: true, copied: true, paraphrased: true, cited: true}, targetEvidenceId};
         pdfHighlights = {};
-        document.getElementById('internal-pdf-modal').style.display = 'flex';
+        modal.style.display = 'flex';
+        updateEvidenceNavigation();
         showPdfPage();
     } catch (error) { showToast(error.message || 'تعذر عرض PDF', 'error'); }
 }
@@ -24,42 +130,44 @@ async function openInternalPdf(kind, id, page = 1, fileIndex = null, targetEvide
 async function loadPdfHighlights() {
     if (!pdfView.base || pdfView.query === undefined) return [];
 
-    const cacheKey = pdfView.page;
+    const view = pdfView;
+    const cache = pdfHighlights;
+    const cacheKey = view.page;
     if (pdfHighlights[cacheKey]) return pdfHighlights[cacheKey];
 
     try {
-        const url = pdfView.base + '/highlights' + (pdfView.query || '?') + (pdfView.query ? '&' : '') + 'page=' + pdfView.page;
+        const url = view.base + '/highlights' + (view.query ? view.query + '&' : '?') + 'page=' + cacheKey;
         const response = await fetch(url);
         if (!response.ok) return [];
         const data = await response.json();
-        pdfHighlights[cacheKey] = data.highlights || [];
-        return pdfHighlights[cacheKey];
+        if (pdfView !== view || pdfHighlights !== cache) return [];
+        cache[cacheKey] = data.highlights || [];
+        const keys = Object.keys(cache);
+        if (keys.length > 20) delete cache[keys.find(key => Number(key) !== cacheKey)];
+        return cache[cacheKey];
     } catch (error) {
         console.error('Failed to load highlights:', error);
         return [];
     }
 }
 
-async function showPdfPage() {
-    const image = document.getElementById('internal-pdf-image');
-    image.style.width = (pdfView.scale * 100) + '%';
-    document.getElementById('internal-pdf-number').value = pdfView.page;
-    document.getElementById('internal-pdf-total').textContent = '/ ' + pdfView.count;
-    document.getElementById('internal-pdf-prev').disabled = pdfView.page <= 1;
-    document.getElementById('internal-pdf-next').disabled = pdfView.page >= pdfView.count;
-    image.onerror = () => showToast('تعذر عرض الصفحة؛ تحقق من صلاحية المستند والجلسة', 'error');
+function closeInternalPdf() {
+    document.getElementById('internal-pdf-modal').style.display = 'none';
+    cancelPdfImage(document.getElementById('internal-pdf-image'));
+    const request = pdfView.request + 1;
+    if (pdfViewBeforeModal) {
+        pdfView = pdfViewBeforeModal.view;
+        pdfHighlights = pdfViewBeforeModal.highlights;
+        pdfViewBeforeModal = null;
+        updateEvidenceNavigation();
+        showInlinePdfPage();
+    }
+    pdfView.request = request;
+}
 
-    // Load and render highlights after image loads
-    image.onload = async () => {
-        const highlights = await loadPdfHighlights();
-        renderPdfHighlights(highlights);
-        // Focus target highlight if specified
-        if (pdfView.targetEvidenceId) {
-            const focused = focusHighlightByEvidenceId(pdfView.targetEvidenceId, 'pdf-highlights-overlay');
-            if (focused) pdfView.targetEvidenceId = null;
-        }
-    };
-    image.src = pdfView.base + '/page' + (pdfView.query || '?') + (pdfView.query ? '&' : '') + 'page=' + pdfView.page;
+function showPdfPage() {
+    const modal = document.getElementById('internal-pdf-modal');
+    if (modal?.style.display === 'flex') showReportPdfPage(false);
 }
 
 function getHighlightStatus(highlight) {
@@ -216,7 +324,7 @@ function showHighlightEvidence(highlight) {
             overflow-y: auto;
             box-shadow: 0 4px 12px rgba(0,0,0,0.15);
             z-index: 12100;
-            font-family: Cairo, system-ui, sans-serif;
+            font-family: 'Segoe UI', Tahoma, Arial, 'Traditional Arabic', sans-serif;
             direction: rtl;
         `;
         document.body.appendChild(popup);
@@ -241,7 +349,7 @@ function showHighlightEvidence(highlight) {
                     : `<div style="font-weight:700; color:#0f2b5c; font-size:13px;">${sourceTitle}</div>`}
                 <div style="font-size: 12px; color: #64748b;">${escapeHtml(highlight.source_author || 'غير متاح')}</div>
             </div>
-            <button style="background: none; border: none; cursor: pointer; font-size: 16px; color: #64748b;" onclick="this.closest('#pdf-highlight-popup').style.display = 'none';">✕</button>
+            <button style="background: none; border: none; cursor: pointer; padding: 4px; display: inline-flex; align-items: center; justify-content: center; color: #64748b;" onclick="this.closest('#pdf-highlight-popup').style.display = 'none';" title="إغلاق"><svg style="width:14px;height:14px;stroke:currentColor;stroke-width:2.2;" viewBox="0 0 24 24" fill="none" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
         </div>
         <div style="border-top: 1px solid #e2e8f0; padding-top: 12px; margin-top: 12px;">
             <div style="font-size: 11px; font-weight: 700; color: #475569; margin-bottom: 4px;">التطابق: ${highlight.pct ? highlight.pct + '%' : 'غير متاح'}</div>
@@ -249,7 +357,7 @@ function showHighlightEvidence(highlight) {
             <div style="font-size: 12px; background: #f8fafc; padding: 8px; border-radius: 4px; margin-bottom: 8px; color: #0f172a;" dir="auto">
                 ${escapeHtml(highlight.matched_text || '')}
             </div>
-            ${sourceUrl ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer" style="display:block; text-align:center; background:#102f63; color:white; text-decoration:none; padding:7px 10px; border-radius:6px; font-size:12px; font-weight:700;">فتح الرسالة/الجزء المصدر في نافذة جديدة ↗</a>` : ''}
+            ${sourceUrl ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer" style="display:block; text-align:center; background:#102f63; color:white; text-decoration:none; padding:7px 10px; border-radius:6px; font-size:12px; font-weight:700;">فتح المصدر في نافذة جديدة</a>` : ''}
         </div>
     `;
     popup.style.display = 'block';
@@ -260,16 +368,18 @@ function changePdfPage(delta) {
     showPdfPage();
     showInlinePdfPage();
 }
-function jumpPdfPage(value) { pdfView.page = Math.max(1, Math.min(pdfView.count, Number(value) || 1)); showPdfPage(); showInlinePdfPage(); }
+function jumpPdfPage(value) { pdfView.page = Math.max(1, Math.min(pdfView.count, Math.trunc(Number(value)) || 1)); showPdfPage(); showInlinePdfPage(); }
 
 async function loadPdfEvidenceIndex() {
     if (pdfView.evidenceIndexLoaded) return pdfView.evidenceIndex || [];
     if (!pdfView.base) return [];
     try {
-        const url = pdfView.base + '/evidence-index' + (pdfView.query || '');
+        const view = pdfView;
+        const url = view.base + '/evidence-index' + (view.query || '');
         const response = await fetch(url);
         const data = await response.json();
         if (!response.ok) throw new Error(getErrorMessage(data, 'تعذر تحميل مواضع التطابق'));
+        if (view !== pdfView) return [];
         pdfView.evidenceIndex = Array.isArray(data.items) ? data.items : [];
         pdfView.evidenceIndexLoaded = true;
         if (pdfView.evidencePosition < 0 && pdfView.evidenceIndex.length) {
@@ -394,107 +504,77 @@ function setInlinePdfPageState(mode, message = '') {
     if (retry) retry.style.display = mode === 'error' ? 'inline-flex' : 'none';
 }
 
-// Inline PDF viewer for embedded report view. Page bytes are fetched with an
-// abortable request so rapid navigation cannot let an old response overwrite
-// the current page. Transient failures are retried before exposing an error.
 function showInlinePdfPage() {
     const image = document.getElementById('inline-pdf-image');
-    if (!image) return;
+    if (image?.offsetParent && document.getElementById('internal-pdf-modal')?.style.display !== 'flex') {
+        showReportPdfPage(true);
+    }
+}
 
-    const loadSequence = ++inlinePdfLoadSequence;
-    if (inlinePdfLoadController) inlinePdfLoadController.abort();
+async function showReportPdfPage(inline) {
+    const prefix = inline ? 'inline-pdf-' : 'internal-pdf-';
+    const image = document.getElementById(prefix + 'image');
+    const overlayId = inline ? 'inline-pdf-highlights-overlay' : 'pdf-highlights-overlay';
+    const render = inline ? renderInlinePdfHighlights : renderPdfHighlights;
+    const view = pdfView;
+    const {base, query, page, count, scale} = view;
+    if (!base || !count) return;
+    const url = pdfPageUrl(base, query, page);
+    const isCurrent = () => pdfView === view && view.page === page &&
+        pdfImageLoads.get(image)?.url === url && !pdfImageLoads.get(image).controller.signal.aborted;
 
-    image.style.width = (pdfView.scale * 100) + '%';
+    image.style.width = (scale * 100) + '%';
+    document.getElementById(prefix + 'number').value = page;
+    const fileIndex = query ? Number(new URLSearchParams(query).get('file_index')) : null;
+    const section = base === '/api/pdf/report/' + _currentReportData?.id && _currentReportData?.academic_sections?.find(item =>
+        item.page_number === page && (item.file_index ?? 0) === (fileIndex ?? 0));
+    const sectionNote = section?.excluded ? '، مستبعدة من حساب التشابه' :
+        section?.needs_confirmation ? '، تحتاج إلى مراجعة' : '';
+    const localTotal = 'من ' + count + sectionNote;
+    let thesisNote = '';
+    if (_currentReportData?.file_page_ranges?.length > 1 && (!query || !query.includes('file_index='))) {
+        const currentRange = _currentReportData.file_page_ranges.find(r =>
+            page > r.offset && page <= (r.offset + r.page_count)
+        );
+        if (currentRange) {
+            const localP = page - currentRange.offset;
+            const fname = currentRange.original_filename || _currentReportData.file_names?.[currentRange.file_index] || '';
+            thesisNote = ' (' + fname + ': ص ' + localP + ' من ' + currentRange.page_count + ')';
+        }
+    }
+    document.getElementById(prefix + 'total').textContent = view.range?.page_count
+        ? localTotal + '، صفحة الرسالة ' + (view.range.offset + page) : (localTotal + thesisNote);
+    document.getElementById(prefix + 'prev').disabled = page <= 1;
+    document.getElementById(prefix + 'next').disabled = page >= count;
+    if (image.dataset.pageUrl !== url) {
+        document.getElementById(overlayId)?.replaceChildren();
+        if (inline) setInlinePdfPageState('loading', 'جارٍ تحميل الصفحة...');
+    }
 
-    const numberEl = document.getElementById('inline-pdf-number');
-    const totalEl = document.getElementById('inline-pdf-total');
-    const prevBtn = document.getElementById('inline-pdf-prev');
-    const nextBtn = document.getElementById('inline-pdf-next');
-
-    if (numberEl) numberEl.value = pdfView.page;
-    if (totalEl) totalEl.textContent = '/ ' + pdfView.count;
-    if (prevBtn) prevBtn.disabled = pdfView.page <= 1;
-    if (nextBtn) nextBtn.disabled = pdfView.page >= pdfView.count;
-
-    const oldOverlay = document.getElementById('inline-pdf-highlights-overlay');
-    if (oldOverlay) oldOverlay.innerHTML = '';
-    setInlinePdfPageState('loading', 'جاري تحميل الصفحة...');
-
-    const requestedPage = pdfView.page;
-    const pageUrl = pdfView.base + '/page' + (pdfView.query || '?') + (pdfView.query ? '&' : '') + 'page=' + requestedPage;
-
-    const onPageLoaded = async () => {
-        if (loadSequence !== inlinePdfLoadSequence) return;
-        setInlinePdfPageState('hidden');
+    try {
+        if (!await displayPdfImage(image, base, query, page, count) || !isCurrent()) return;
+        image.dataset.pageUrl = url;
+        if (inline) setInlinePdfPageState('hidden');
         const highlights = await loadPdfHighlights();
-        if (loadSequence !== inlinePdfLoadSequence) return;
-        renderInlinePdfHighlights(highlights);
-        if (pdfView.evidenceIndex && pdfView.evidenceIndex.length) {
-            const currentItem = pdfView.evidencePosition >= 0 ? pdfView.evidenceIndex[pdfView.evidencePosition] : null;
-            if (!currentItem || currentItem.page !== pdfView.page) {
-                const idx = pdfView.evidenceIndex.findIndex(item => item.page === pdfView.page);
-                if (idx !== -1) {
-                    pdfView.evidencePosition = idx;
-                    updateEvidenceNavigation();
-                }
-            }
+        if (!isCurrent()) return;
+        render(highlights);
+        if (!view.evidenceIndexLoaded && !view.loadingEvidenceIndex) {
+            view.loadingEvidenceIndex = true;
+            loadPdfEvidenceIndex().finally(() => { view.loadingEvidenceIndex = false; });
         }
-        if (pdfView.targetEvidenceId) {
-            const focused = focusHighlightByEvidenceId(pdfView.targetEvidenceId, 'inline-pdf-highlights-overlay');
-            if (focused) pdfView.targetEvidenceId = null;
+        if (view.targetEvidenceId && focusHighlightByEvidenceId(view.targetEvidenceId, overlayId)) {
+            view.targetEvidenceId = null;
         }
-    };
-
-    const attemptLoad = async (attempt) => {
-        if (loadSequence !== inlinePdfLoadSequence) return;
-        inlinePdfLoadController = new AbortController();
-        if (attempt > 0) {
-            setInlinePdfPageState('loading', `تعذر التحميل مؤقتاً — إعادة المحاولة ${attempt + 1} من 3...`);
+        const position = view.evidenceIndex?.findIndex(item => item.page === page) ?? -1;
+        if (!view.evidenceIndex?.[view.evidencePosition] || view.evidenceIndex[view.evidencePosition].page !== page) {
+            if (position >= 0) view.evidencePosition = position;
+            updateEvidenceNavigation();
         }
-        try {
-            const response = await fetch(pageUrl, {
-                signal: inlinePdfLoadController.signal,
-                cache: attempt === 0 ? 'default' : 'reload',
-            });
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            const blob = await response.blob();
-            if (!blob.type.startsWith('image/')) throw new Error('الاستجابة ليست صورة صالحة');
-            if (loadSequence !== inlinePdfLoadSequence) return;
-
-            const objectUrl = URL.createObjectURL(blob);
-            if (inlinePdfObjectUrl) URL.revokeObjectURL(inlinePdfObjectUrl);
-            inlinePdfObjectUrl = objectUrl;
-            image.onload = async () => {
-                if (inlinePdfObjectUrl === objectUrl) {
-                    URL.revokeObjectURL(objectUrl);
-                    inlinePdfObjectUrl = null;
-                }
-                await onPageLoaded();
-            };
-            image.onerror = () => {
-                if (inlinePdfObjectUrl === objectUrl) {
-                    URL.revokeObjectURL(objectUrl);
-                    inlinePdfObjectUrl = null;
-                }
-                if (attempt < 2) {
-                    window.setTimeout(() => attemptLoad(attempt + 1), 250 * (attempt + 1));
-                } else if (loadSequence === inlinePdfLoadSequence) {
-                    setInlinePdfPageState('error', 'تعذر عرض الصفحة بعد 3 محاولات');
-                }
-            };
-            image.src = objectUrl;
-        } catch (error) {
-            if (error.name === 'AbortError' || loadSequence !== inlinePdfLoadSequence) return;
-            if (attempt < 2) {
-                window.setTimeout(() => attemptLoad(attempt + 1), 250 * (attempt + 1));
-            } else {
-                console.error('Failed to load inline PDF page:', error);
-                setInlinePdfPageState('error', 'تعذر عرض الصفحة بعد 3 محاولات');
-            }
-        }
-    };
-
-    attemptLoad(0);
+    } catch (error) {
+        if (pdfView !== view || view.page !== page) return;
+        if (inline) setInlinePdfPageState('error', 'تعذّر عرض الصفحة. أعد المحاولة.');
+        else if (image.offsetParent) showToast('تعذّر عرض الصفحة.', 'error');
+    }
 }
 
 function renderInlinePdfHighlights(highlights) {
@@ -577,22 +657,35 @@ function attachPdfEvidence(report) {
     const target = document.getElementById('pdf-evidence-links');
     if (!target) return;
     target.replaceChildren();
-    function button(label, kind, id, page, index) {
-        const element = document.createElement('button'); element.className = 'btn-secondary'; element.textContent = label;
-        element.style.margin = '4px';
-        element.onclick = () => openInternalPdf(kind, id, page, index); return element;
-    }
-    const container = document.createElement('div');
-    container.style.cssText = 'display:flex; flex-wrap:wrap; gap:8px; align-items:center;';
-    
-    if (report.is_combined_thesis) {
-        (report.part_summaries || []).forEach(part => {
-            container.append(button('عارض الجزء: ' + (part.part_title || part.part_id), 'part', part.part_id, 1));
-        });
-    } else if (report.file_count > 1) {
-        (report.file_names || []).forEach((name,index) => container.append(button('عرض ملف: ' + name, 'report', report.id, 1, index)));
-    } else {
-        container.append(button('فتح البحث مع التحديد في عارض PDF', 'report', report.id, 1));
-    }
-    target.append(container);
+    if (!report || !(report.file_count > 1 || report.is_combined_thesis)) return;
+
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', 'أبواب وفصول الرسالة');
+    select.className = 'btn-secondary';
+    select.style.padding = '4px 8px';
+    select.style.fontSize = '12px';
+    select.style.borderRadius = '6px';
+    const placeholder = new Option('الانتقال إلى فصل / جزء...', '');
+    placeholder.disabled = true;
+    placeholder.selected = true;
+    select.append(placeholder);
+
+    const ranges = report.file_page_ranges || [];
+    (report.file_names || []).forEach((name, index) => {
+        const range = ranges.find(item => item.file_index === index);
+        const startP = range ? (range.offset + 1) : 1;
+        const endP = range ? (range.offset + range.page_count) : '';
+        const pageText = range ? (' (ص ' + startP + ' - ' + endP + ')') : '';
+        select.append(new Option(name + pageText, String(startP)));
+    });
+
+    select.onchange = () => {
+        const targetPage = Number(select.value);
+        if (targetPage && !isNaN(targetPage)) {
+            pdfView.page = targetPage;
+            showReportPdfPage(true);
+        }
+        select.value = '';
+    };
+    target.append(select);
 }

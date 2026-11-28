@@ -12,7 +12,8 @@ def test_real_word_conversion_releases_files(tmp_path,trial):
     import psutil
     import fitz
     from docx import Document
-    from app.services.document_preview_service import _convert_with_word
+    # Exercise the bounded application path; native COM faults must stay in its helper.
+    from app.services.document_preview_service import _convert_isolated as _convert_with_word
     def word_processes():
         return [p.pid for p in psutil.process_iter(['name']) if (p.info['name'] or '').lower()=='winword.exe']
     before=word_processes()
@@ -43,3 +44,23 @@ def test_real_word_conversion_releases_files(tmp_path,trial):
     assert handle not in (None,ctypes.c_void_p(-1).value),'Original document still has incompatible open handles'
     kernel.CloseHandle(handle)
     print(json.dumps({'trial':trial,'conversion_seconds':elapsed,'word_pids_before':before,'word_pids_immediate':immediate,'word_pids_after_grace':word_processes(),'source_unchanged':True,'files_released':True}))
+
+
+@pytest.mark.skipif(os.environ.get('RUN_STAGE8K_WORD')!='1',reason='requires local Windows Word installation')
+def test_real_isolated_word_helper_releases_owned_tree(tmp_path):
+    import psutil
+    import fitz
+    from docx import Document
+    from app.services.document_preview_service import _convert_isolated
+    before = {p.pid for p in psutil.process_iter(['name'])
+              if (p.info['name'] or '').lower() == 'winword.exe'}
+    source = tmp_path / 'source.docx'
+    doc = Document(); doc.add_paragraph('دراسة عربية لاختبار التحويل المحلي الآمن.'); doc.save(source)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    output = tmp_path / 'preview.pdf'
+    _convert_isolated(source, output)
+    with fitz.open(output) as pdf:
+        assert len(pdf) > 0
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    assert not [p.pid for p in psutil.process_iter(['name'])
+                if (p.info['name'] or '').lower() == 'winword.exe' and p.pid not in before]

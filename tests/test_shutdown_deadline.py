@@ -83,6 +83,30 @@ def test_active_scan_finishes_within_deadline(controlled, monkeypatch):
     assert future.done() and c.shutdown_status == 'complete'
 
 
+def test_shutdown_drains_interrupted_converter_and_keeps_original(controlled, monkeypatch, tmp_path):
+    import subprocess
+    import sys
+    from app.utils.owned_process import run_converter
+    c, executor, release = controlled
+    monkeypatch.setenv('APP_SHUTDOWN_TIMEOUT_SECONDS', '5')
+    source = tmp_path / 'original.docx'
+    source.write_bytes(b'original retained')
+    entered = threading.Event()
+    def conversion():
+        entered.set()
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_converter([sys.executable, '-c',
+                "import sys,time; sys.stdin.buffer.readline(); time.sleep(120)"],
+                timeout=.3, cwd=tmp_path)
+    future = executor.submit(conversion)
+    assert entered.wait(2)
+    c.stop()
+    future.result(timeout=2)
+    assert c.shutdown_status == 'complete'
+    assert source.read_bytes() == b'original retained'
+    assert not c.lock_file.exists()
+
+
 @pytest.mark.parametrize('value', ['0', '-1', 'nan', 'inf'])
 def test_invalid_deadline_does_not_start_shutdown(controlled, monkeypatch, value):
     c, executor, release = controlled

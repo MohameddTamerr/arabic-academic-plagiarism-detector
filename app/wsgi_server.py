@@ -110,8 +110,8 @@ def run_production_server(
 
     logger.info(start_banner)
     logger.info(serve_msg)
-    print(f"[✓] {start_banner}")
-    print(f"[✓] {serve_msg}")
+    print(f"[OK] {start_banner}")
+    print(f"[OK] {serve_msg}")
 
     if log_file:
         try:

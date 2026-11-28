@@ -190,7 +190,7 @@ def regenerate_recovery_route():
     # التحقق من كلمة المرور الحالية
     auth_user = user_repo.authenticate_user(user.get('username'), current_pass)
     if not auth_user:
-        return jsonify({'success': False, 'error': 'كلمة المرور الحالية غير صحيحة', 'error_code': ErrorCode.AUTH_INVALID_CREDENTIAL}), 400
+        return jsonify({'success': False, 'error': 'كلمة المرور الحالية غير صحيحة', 'error_code': ErrorCode.AUTH_INVALID_CREDENTIALS}), 400
 
     ok, card_data, msg = recovery_service.enroll_recovery_credential(
         user_id=user.get('id'),

@@ -8,8 +8,19 @@
 - توثق الحدث في سجل التدقيق المؤسسي.
 """
 import sys
+import os
 import argparse
 from pathlib import Path
+
+# Fix Windows console Arabic output encoding
+if sys.platform == "win32":
+    try:
+        if sys.stdout is not None:
+            sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        if sys.stderr is not None:
+            sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -95,8 +106,9 @@ def main():
     args = parser.parse_args()
 
     print("\n" + "=" * 70)
-    print("      أكاديمية الشرطة — كلية الدراسات العليا")
-    print("   منظومة كشف الاستلال العلمي — أداة الاسترداد الطارئ لحساب المدير")
+    print("                    RAASID | راصد")
+    print("    المنظومة الإلكترونية لفحص التشابه النصي والاقتباس العلمي")
+    print("              أداة الاسترداد الطارئ لحساب المدير")
     print("=" * 70)
 
     # 1. التحقق من صلاحيات مسؤول ويندوز

@@ -155,31 +155,41 @@ def test_password_hash_never_exposed_in_api(client, clean_auth_db):
 
 
 def test_minimum_password_policy_enforced():
-    """5. التحقق من رفض كلمات المرور الأقل من 12 خانة وفق السياسة المؤسسية."""
-    ok, err = validate_password_strength('Short123')
+    """5. التحقق من رفض كلمات المرور الأقل من 8 خانات وفق السياسة المؤسسية وقبول ما عداها."""
+    ok, err = validate_password_strength('Short12')  # 7 chars
     assert ok is False
-    assert '12 خانة' in err
+    assert '8 أحرف' in err
+
+    # قبول كلمات المرور المكونة من 8 خانات أو أكثر
+    ok8, err8 = validate_password_strength('password')
+    assert ok8 is True
+    assert err8 == ""
 
 
-def test_common_password_denylist_rejected():
-    """6. التحقق من رفض كلمات المرور الشائعة من قائمة الحظر المحلية."""
-    ok, err = validate_password_strength('123456789012')
-    assert ok is False
-    assert 'شائعة' in err
+def test_password_policy_accepts_numbers_and_text():
+    """6. التحقق من قبول كلمات المرور المكونة من أرقام فقط أو نصوص عادية أو لغة عربية عند بلوغ 8 خانات."""
+    ok_num, _ = validate_password_strength('12345678')
+    assert ok_num is True
+
+    ok_text, _ = validate_password_strength('academicresearch')
+    assert ok_text is True
+
+    ok_ar, _ = validate_password_strength('كلمةالمرورالسرية')
+    assert ok_ar is True
 
 
-def test_username_like_password_rejected():
-    """7. التحقق من رفض كلمة المرور عند احتوائها على اسم المستخدم."""
+def test_username_allowed_in_password():
+    """7. التحقق من قبول كلمة المرور حتى وإن احتوت على اسم المستخدم طالما استوفت الحد الأدنى (8 خانات)."""
     ok, err = validate_password_strength('passTamer123456', username='tamer')
-    assert ok is False
-    assert 'اسم المستخدم' in err
+    assert ok is True
+    assert err == ""
 
 
-def test_password_policy_rejects_full_name_subparts():
-    """التحقق من رفض كلمات المرور التي تحتوي على أجزاء من الاسم الكامل للمستخدم."""
+def test_password_policy_allows_full_name_subparts():
+    """التحقق من عدم رفض كلمات المرور بسبب احتوائها على أجزاء من الاسم عند استيفاء 8 خانات."""
     ok, err = validate_password_strength('passDarwish2026!', username='tdarwish', full_name='Tamer Darwish')
-    assert ok is False
-    assert 'اسمك الشخصي' in err
+    assert ok is True
+    assert err == ""
 
 
 def test_short_name_fragments_do_not_cause_unreasonable_password_rejection():

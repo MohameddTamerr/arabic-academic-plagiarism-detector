@@ -12,6 +12,7 @@ import sys
 import threading
 import uuid
 import weakref
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -104,16 +105,15 @@ def _convert_with_word(source: Path, destination: Path) -> None:
     document = None
     owned_process = None
     with _word_automation_lock():
+        helper_job = os.environ.get('ARABIC_PREVIEW_JOB')
+        before_word = set()
+        if helper_job:
+            import psutil
+            before_word = {p.pid for p in psutil.process_iter(['name'])
+                           if (p.info['name'] or '').lower() == 'winword.exe'}
         pythoncom.CoInitialize()
         try:
             word = win32com.client.DispatchEx("Word.Application")
-            try:
-                import psutil
-                import win32process
-                _, process_id = win32process.GetWindowThreadProcessId(word.Hwnd)
-                owned_process = psutil.Process(process_id)
-            except Exception:
-                logger.warning('Cannot observe owned Word shutdown', exc_info=True)
             word.Visible = False
             word.DisplayAlerts = 0
             try:
@@ -130,6 +130,26 @@ def _convert_with_word(source: Path, destination: Path) -> None:
                 OpenAndRepair=True,
                 NoEncodingDialog=True,
             )
+            try:
+                import psutil
+                import win32process
+                try:
+                    hwnd = word.Hwnd
+                except AttributeError:
+                    hwnd = document.ActiveWindow.Hwnd
+                _, process_id = win32process.GetWindowThreadProcessId(hwnd)
+                owned_process = psutil.Process(process_id)
+                if helper_job:
+                    if process_id in before_word:
+                        # Never kill or quit a Word server that existed before this helper.
+                        word = None
+                        raise DocumentPreviewError('Word reused an existing user process')
+                    from app.utils.owned_process import attach_word_to_helper_job
+                    attach_word_to_helper_job(owned_process)
+            except Exception:
+                logger.warning('Cannot observe owned Word shutdown', exc_info=True)
+                if helper_job:
+                    raise
             document.ExportAsFixedFormat(
                 OutputFileName=str(destination.resolve()),
                 ExportFormat=17,  # wdExportFormatPDF
@@ -160,6 +180,8 @@ def _convert_with_word(source: Path, destination: Path) -> None:
                 except Exception:
                     logger.warning("Failed to close Word preview process", exc_info=True)
             word = None
+            import gc
+            gc.collect()
             pythoncom.CoUninitialize()
             if owned_process is not None:
                 try:
@@ -207,6 +229,37 @@ def _convert_with_libreoffice(source: Path, destination: Path) -> None:
             logger.warning('Failed to remove conversion directory %s', output_dir, exc_info=True)
 
 
+def _convert_local(source: Path, destination: Path) -> None:
+    try:
+        _convert_with_word(source, destination)
+    except DocumentPreviewError as exc:
+        logger.info('Microsoft Word preview failed; trying LibreOffice: %s', exc)
+        _convert_with_libreoffice(source, destination)
+
+
+def _convert_isolated(source: Path, destination: Path) -> None:
+    from app.utils.owned_process import run_converter
+    import math
+    timeout = float(os.environ.get('DOCUMENT_CONVERSION_TIMEOUT_SECONDS', '120'))
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise DocumentPreviewError('Invalid document conversion timeout')
+    # Parent owns temporary directories even if the converter is interrupted.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='preview-', dir=destination.parent) as workspace:
+        output = Path(workspace) / 'preview.pdf'
+        if getattr(sys, 'frozen', False):
+            command = [sys.executable, '--word-preview-worker', str(source.resolve()), str(output)]
+        else:
+            command = [sys.executable, '-m', 'app.single_exe.preview_worker', str(source.resolve()), str(output)]
+        try:
+            result = run_converter(command, timeout=timeout, cwd=config.BASE_DIR)
+        except subprocess.TimeoutExpired as exc:
+            raise DocumentPreviewError('Document preview conversion timed out') from exc
+        if result.returncode or not output.is_file() or not output.stat().st_size:
+            raise DocumentPreviewError('Local document preview conversion failed')
+        os.replace(output, destination)
+
+
 def ensure_pdf_preview(source_path: str | Path) -> Path:
     """Return the PDF itself or a cached PDF preview for a DOCX document."""
     source = Path(source_path)
@@ -228,11 +281,7 @@ def ensure_pdf_preview(source_path: str | Path) -> Path:
 
         temporary = destination.with_name(f".{destination.stem}-{uuid.uuid4().hex}.pdf")
         try:
-            try:
-                _convert_with_word(source, temporary)
-            except DocumentPreviewError as word_error:
-                logger.info("Microsoft Word preview conversion failed; trying LibreOffice: %s", word_error)
-                _convert_with_libreoffice(source, temporary)
+            _convert_isolated(source, temporary)
             if not temporary.is_file() or temporary.stat().st_size == 0:
                 raise DocumentPreviewError("تم إنشاء معاينة فارغة للمستند")
             os.replace(temporary, destination)

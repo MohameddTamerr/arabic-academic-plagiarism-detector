@@ -8,8 +8,10 @@
 """
 
 from typing import Optional
+from plagiarism_detector.scan_timing import timed
 
 
+@timed('source_attribution')
 def compute_source_allowance(
     source_id: int,
     source_title: str,

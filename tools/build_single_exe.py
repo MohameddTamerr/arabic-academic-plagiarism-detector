@@ -48,6 +48,7 @@ def build_single_exe(
     dist_dir: Path | str = DIST_DIR,
     terminate_running: bool = True,
     manifest_file: Path | str = MANIFEST_FILE,
+    one_folder: bool = False,
 ):
     """Build the application, optionally into a side-by-side staging folder."""
     resolved_dist_dir = Path(dist_dir).resolve()
@@ -97,15 +98,19 @@ def build_single_exe(
             f"Missing bundled semantic model files: {missing_semantic_files}"
         )
 
+    hybrid_tfidf = MODELS_DIR / 'ai_classifier' / 'domain_robust_stylometric_tfidf.joblib'
+    enhanced_tfidf = MODELS_DIR / 'ai_classifier' / 'enhanced_contrastive_stylometric_tfidf.joblib'
+    if not hybrid_tfidf.is_file() and not enhanced_tfidf.is_file():
+        raise FileNotFoundError(f'Missing offline Hybrid Ensemble component in {MODELS_DIR / "ai_classifier"}')
     ai_snapshot_dir = MODELS_DIR / 'ai_classifier' / 'nawaf_int8'
     required_ai_files = [
         ai_snapshot_dir / 'nawaf_int8.onnx',
         ai_snapshot_dir / 'nawaf_int8.onnx.manifest.json',
-        ai_snapshot_dir / 'nawaf_int8.jit',
-        ai_snapshot_dir / 'nawaf_int8.manifest.json',
         ai_snapshot_dir / 'hashes_nawaf.json',
         ai_snapshot_dir / 'config.json',
         ai_snapshot_dir / 'tokenizer.json',
+        ai_snapshot_dir / 'tokenizer_config.json',
+        ai_snapshot_dir / 'special_tokens_map.json',
         ai_snapshot_dir / 'vocab.txt',
     ]
     missing_ai_files = [
@@ -128,7 +133,7 @@ def build_single_exe(
     args = [
         str(ENTRY_POINT),
         f"--name={output_name}",
-        "--onefile",
+        "--onedir" if one_folder else "--onefile",
         "--noconsole",
         f"--icon={ICON_FILE}",
         "--clean",
@@ -139,7 +144,7 @@ def build_single_exe(
         f"--add-data={STATIC_DIR};static",
         f"--add-data={TESSDATA_DIR};tessdata",
         f"--add-data={TESSDATA_FAST_DIR};tessdata_fast",
-        f"--add-data={MODELS_DIR};models",
+        f"--add-data={app_config.SEMANTIC_MODEL_PATH};models/{app_config.SEMANTIC_MODEL_PATH.name}",
         f"--add-data={LOGO_FILE};.",
         f"--add-data={Path(manifest_file).resolve()};.",
         f"--add-data={SKLEARN_REPR_ASSETS_DIR};sklearn/utils/_repr_html",
@@ -222,11 +227,15 @@ def build_single_exe(
         "--hidden-import=app.single_exe.entrypoint",
         "--hidden-import=app.single_exe.app_controller",
         "--hidden-import=app.single_exe.worker_runner",
+        "--hidden-import=app.single_exe.preview_worker",
+        "--hidden-import=tools.phase1_runtime_probe",
+        "--hidden-import=tools.train_and_evaluate_large_detector",
         "--hidden-import=app.single_exe.gui_controller",
         "--hidden-import=app.single_exe.tray_controller",
         "--hidden-import=win32gui",
         "--hidden-import=win32con",
         "--hidden-import=win32api",
+        "--hidden-import=win32process",
         "--hidden-import=pythoncom",
         "--hidden-import=pywintypes",
         "--hidden-import=win32com",
@@ -253,6 +262,8 @@ def build_single_exe(
         "--hidden-import=camel_tools.tokenizers.word",
         "--hidden-import=camel_tools.utils.dediac",
         "--hidden-import=camel_tools.utils.normalize",
+        "--collect-data=camel_tools",
+        "--copy-metadata=camel_tools",
         "--hidden-import=emoji",
 
         # Excludes
@@ -272,12 +283,20 @@ def build_single_exe(
     # vendored NumPy/SciPy/scikit-learn release. Mixing them causes the frozen
     # application to fail while importing NumPy C-extensions at startup.
     args.extend(vendor_runtime_binaries)
+    # ONNX research diagnostics require no TorchScript graph. Preserve that
+    # original graph in the source/model archive, not in the operator executable.
+    args.extend(f'--add-data={path};models/ai_classifier/nawaf_int8' for path in required_ai_files)
+    if hybrid_tfidf.is_file():
+        args.append(f'--add-data={hybrid_tfidf};models/ai_classifier')
+    if enhanced_tfidf.is_file():
+        args.append(f'--add-data={enhanced_tfidf};models/ai_classifier')
 
     print("Executing PyInstaller compiler...")
     PyInstaller.__main__.run(args)
     t1 = time.perf_counter()
 
-    exe_path = resolved_dist_dir / f"{output_name}.exe"
+    binary_dir = resolved_dist_dir / output_name if one_folder else resolved_dist_dir
+    exe_path = binary_dir / f"{output_name}.exe"
     if not exe_path.exists():
         print("[CRITICAL ERROR] Target executable was not generated!")
         sys.exit(1)

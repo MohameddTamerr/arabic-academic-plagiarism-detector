@@ -37,9 +37,10 @@ from app.routes.user_routes import user_bp
 from app.routes.thesis_routes import thesis_bp
 from app.routes.common_phrases_routes import common_phrases_bp
 from app.routes.pdf_routes import pdf_bp
+from app.routes.corpus_library_routes import corpus_library_bp
 
 
-def create_app() -> Flask:
+def create_app(*, database_initialized: bool = False) -> Flask:
     # 1. تهيئة التسجيل المركزي
     setup_logging()
 
@@ -80,11 +81,31 @@ def create_app() -> Flask:
         if err:
             return err
 
+    @app.after_request
+    def enforce_utf8_charset(response):
+        ct = response.headers.get('Content-Type', '')
+        if ('text/' in ct or 'javascript' in ct or 'json' in ct) and 'charset' not in ct.lower():
+            response.headers['Content-Type'] = f'{ct}; charset=utf-8'
+        return response
+
     # 3. تهيئة قاعدة البيانات والجداول واستدراك المهام المنقطعة
-    init_database()
+    if not database_initialized:
+        init_database()
     try:
         from app.services import job_queue_service
+        from app.repositories import report_repo
         job_queue_service.recover_interrupted_jobs()
+        job_queue_service.cleanup_completed_jobs()
+        report_repo.reconcile_orphan_reports()
+
+        import threading
+        def _warmup_worker():
+            try:
+                from plagiarism_detector.reporting.report_builder import get_pipeline_index
+                get_pipeline_index()
+            except Exception as _we:
+                logger.debug(f"Pre-warmup notice: {_we}")
+        threading.Thread(target=_warmup_worker, daemon=True, name="PipelinePrewarm").start()
     except Exception as e:
         logger.warning(f"تحذير أثناء استدراك المهام المنقطعة عند الإقلاع: {e}")
 
@@ -103,6 +124,7 @@ def create_app() -> Flask:
     app.register_blueprint(thesis_bp)
     app.register_blueprint(common_phrases_bp)
     app.register_blueprint(pdf_bp)
+    app.register_blueprint(corpus_library_bp)
 
     @app.route('/')
     def index():

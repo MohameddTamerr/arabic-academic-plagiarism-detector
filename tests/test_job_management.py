@@ -422,10 +422,17 @@ def test_api_list_jobs_privacy_scoping(client):
     assert len(admin_jobs) >= 2
 
 
-def test_api_cancel_and_retry_endpoints(client):
+def test_api_cancel_and_retry_endpoints(client, monkeypatch):
     """19. اختبار واجهات الإلغاء وإعادة المحاولة والتحقق من التوثيق في سجل التدقيق."""
     headers = {'X-User-Role': 'system_admin', 'X-User-Name': 'admin_user'}
     jid, _ = job_queue_service.enqueue_job(job_type=JobType.SCAN, requested_by='admin_user')
+    from app.services import scan_service
+    observed = []
+
+    def observe_retry(job_id):
+        observed.append((job_id, job_queue_service.get_job(job_id)['status']))
+
+    monkeypatch.setattr(scan_service, 'retry_scan_job', observe_retry)
 
     # 1. إلغاء المهمة عبر API
     resp_cancel = client.post(f'/api/jobs/{jid}/cancel', json={'reason': 'إلغاء تجريبي'}, headers=headers)
@@ -439,6 +446,7 @@ def test_api_cancel_and_retry_endpoints(client):
 
     job = job_queue_service.get_job(jid)
     assert job['status'] == JobStatus.QUEUED
+    assert observed == [(jid, JobStatus.QUEUED)]
 
 
 def test_api_queue_stats(client):
@@ -1053,7 +1061,7 @@ def test_job_api_privacy_strict_scoping(client):
 
 
 def test_research_scan_status_canonical_validation():
-    """33. التحقق من أن Research.scan_status ترفض الحالات غير القانونية (pending, cancelled, error)."""
+    """A running or queued scan can be cancelled without accepting invalid states."""
     from app.workflow.statuses import validate_scan_transition, ScanStatus
     from app.repositories import batch_repo
     from app.models.research_schema import Research
@@ -1071,7 +1079,7 @@ def test_research_scan_status_canonical_validation():
     assert validate_scan_transition(None, 'cancelled') is False
     assert validate_scan_transition(None, 'error') is False
     assert validate_scan_transition('queued', 'pending') is False
-    assert validate_scan_transition('processing', 'cancelled') is False
+    assert validate_scan_transition('processing', 'cancelled') is True
     assert validate_scan_transition('processing', 'error') is False
 
     # 2. التحقق من تحديث السجل عبر قاعدة البيانات
@@ -1083,7 +1091,6 @@ def test_research_scan_status_canonical_validation():
 
     # محاولة التحديث لحالة غير قانونية
     assert batch_repo.update_research_scan_status(res_id, "pending") is False
-    assert batch_repo.update_research_scan_status(res_id, "cancelled") is False
     assert batch_repo.update_research_scan_status(res_id, "error") is False
 
     # التحقق من أن الحالة لم تتغير
@@ -1094,6 +1101,8 @@ def test_research_scan_status_canonical_validation():
     assert batch_repo.update_research_scan_status(res_id, ScanStatus.PROCESSING.value) is True
     r_check2 = batch_repo.get_research(res_id)
     assert r_check2['scan_status'] == ScanStatus.PROCESSING.value
+    assert batch_repo.update_research_scan_status(res_id, ScanStatus.CANCELLED.value) is True
+    assert batch_repo.get_research(res_id)['scan_status'] == ScanStatus.CANCELLED.value
 
 
 def test_backup_cross_process_serialization_multiprocess(tmp_path):
@@ -1137,8 +1146,9 @@ def test_ocr_concurrency_bounding_with_mock(monkeypatch):
     max_concurrent_seen = 0
     exec_lock = threading.Lock()
 
-    def mock_image_to_string(image, lang='ara+eng', config='--psm 6'):
+    def mock_image_to_string(image, lang='ara+eng', config='--psm 6', *, timeout):
         nonlocal active_executions, max_concurrent_seen
+        assert timeout > 0
         with exec_lock:
             active_executions += 1
             if active_executions > max_concurrent_seen:

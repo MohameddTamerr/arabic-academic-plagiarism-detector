@@ -55,3 +55,11 @@ def test_empty_and_long_paragraphs_are_safe():
     source = " ".join(["كلمة%d" % i for i in range(250)])
     result = align_lexical_spans(source, source)
     assert result["matched_suspicious_token_indexes"] == list(range(250))
+
+
+def test_discarded_punctuation_does_not_inflate_token_coverage():
+    suspicious = "المناهج — البحثية الجديدة"
+    aligned = align_lexical_spans(suspicious, "المناهج البحثية الجديدة", use_camel=False)
+    assert aligned["matched_suspicious_token_indexes"] == [0, 1, 2]
+    assert len(aligned["suspicious_tokens"]) == 3
+    assert aligned["spans"][0]["suspicious_text"] == suspicious

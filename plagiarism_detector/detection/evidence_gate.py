@@ -3,6 +3,7 @@
 
 import re
 
+import config
 from plagiarism_detector.preprocessing.normalizer import normalize_light
 
 
@@ -58,7 +59,7 @@ def accept_semantic_paraphrase(
     configured_threshold: float,
     *,
     min_words: int = 8,
-    evidence_threshold: float = 0.80,
+    evidence_threshold: float = None,
     min_length_ratio: float = 0.45,
 ) -> bool:
     """Keep strong, passage-level multilingual rephrases and reject loose topics."""
@@ -70,7 +71,9 @@ def accept_semantic_paraphrase(
         return False
     if shorter / longer < min_length_ratio:
         return False
-    return float(score) >= max(float(configured_threshold), evidence_threshold)
+    floor = float(getattr(config, 'SEMANTIC_MODEL_MIN_SCORE', 0.84))
+    min_req = float(evidence_threshold) if evidence_threshold is not None else floor
+    return float(score) >= max(float(configured_threshold), min_req)
 
 
 def accept_exact_or_near_copy(

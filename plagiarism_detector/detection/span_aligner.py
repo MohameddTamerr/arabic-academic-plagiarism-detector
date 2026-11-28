@@ -7,6 +7,7 @@ normalized string.  Semantic similarity deliberately has no path here.
 from __future__ import annotations
 
 import re
+from plagiarism_detector.scan_timing import timed
 from dataclasses import dataclass, asdict
 from difflib import SequenceMatcher
 from typing import Iterable
@@ -52,15 +53,15 @@ def tokenize_original(text: str, *, use_camel: bool | None = None) -> list[Origi
         from plagiarism_detector.preprocessing.camel_adapter import camel_tokenize_with_offsets
         tokens: list[OriginalToken] = []
         for t in camel_tokenize_with_offsets(text):
-            tokens.append(OriginalToken(t.original, t.normalized, t.start, t.end, t.index))
+            tokens.append(OriginalToken(t.original, t.normalized, t.start, t.end, len(tokens)))
         return tokens
 
     tokens: list[OriginalToken] = []
-    for index, match in enumerate(_TOKEN_RE.finditer(text or "")):
+    for match in _TOKEN_RE.finditer(text or ""):
         original = match.group(0)
         normalized = normalize_aggressive(original)
         if normalized:
-            tokens.append(OriginalToken(original, normalized, match.start(), match.end(), index))
+            tokens.append(OriginalToken(original, normalized, match.start(), match.end(), len(tokens)))
     return tokens
 
 
@@ -118,7 +119,7 @@ def align_lexical_spans(
             token_count=block.size,
         )
         spans.append(span)
-        matched_indexes.update(range(span.suspicious_token_start, span.suspicious_token_end))
+        matched_indexes.update(token.index for token in suspect_block)
     return {
         "spans": [span.to_dict() for span in spans],
         "matched_suspicious_token_indexes": sorted(matched_indexes),
@@ -127,6 +128,7 @@ def align_lexical_spans(
     }
 
 
+@timed('highlight_alignment')
 def alignment_evidence(
     suspicious_text: str,
     source_text: str,

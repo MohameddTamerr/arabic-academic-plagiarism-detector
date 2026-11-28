@@ -161,8 +161,10 @@ def _resolve(kind, record_id):
             part = thesis_repo.get_thesis_part(record['thesis_part_id'])
             return (part or {}).get('file_path'), 200
         if record.get('files') and len(record['files']) > 1:
-            index = request.args.get('file_index', type=int)
-            if index is None or not 0 <= index < len(record['files']):
+            index = request.args.get('file_index', 0, type=int)
+            if index is None:
+                index = 0
+            if not 0 <= index < len(record['files']):
                 return None, 400
             return record['files'][index].get('path') or record['files'][index].get('file_path'), 200
         if record.get('research_id'):
@@ -170,10 +172,10 @@ def _resolve(kind, record_id):
             with base_repo.get_session() as db:
                 files = db.query(ResearchFile).filter_by(research_id=record['research_id']).order_by(ResearchFile.file_order).all()
                 if files:
-                    index = request.args.get('file_index', type=int)
-                    if index is None and len(files) == 1:
+                    index = request.args.get('file_index', 0, type=int)
+                    if index is None:
                         index = 0
-                    if index is None or not 0 <= index < len(files):
+                    if not 0 <= index < len(files):
                         return None, 400
                     return files[index].file_path, 200
         return record.get('file_path') or record.get('final_file_path'), 200
@@ -189,6 +191,63 @@ def _resolve(kind, record_id):
         if not can_view_thesis(actor, thesis):
             return None, 403
         return part['file_path'], 200
+    if kind == 'task':
+        from app.models.schema import JobRecord
+        from app.services.scan_service import _ACTIVE_SCANS
+        import json
+
+        file_path = None
+        # 1. Check in-memory active scans
+        active_scan = _ACTIVE_SCANS.get(str(record_id))
+        if active_scan and isinstance(active_scan, dict):
+            if active_scan.get('report_id'):
+                return _resolve('report', active_scan['report_id'])
+            entries = active_scan.get('file_entries')
+            if entries and isinstance(entries, list):
+                index = request.args.get('file_index', 0, type=int) or 0
+                if 0 <= index < len(entries):
+                    file_path = entries[index].get('path') or entries[index].get('file_path')
+            if not file_path:
+                file_path = active_scan.get('file_path')
+
+        # 2. Check JobRecord in SQLite database
+        if not file_path:
+            with base_repo.get_session() as db:
+                job = db.get(JobRecord, str(record_id))
+                if job:
+                    if job.report_id:
+                        return _resolve('report', job.report_id)
+                    if job.payload_json:
+                        try:
+                            payload = json.loads(job.payload_json)
+                            if isinstance(payload, dict):
+                                file_entries = payload.get('file_entries')
+                                if file_entries and isinstance(file_entries, list):
+                                    index = request.args.get('file_index', 0, type=int) or 0
+                                    if 0 <= index < len(file_entries):
+                                        file_path = file_entries[index].get('path') or file_entries[index].get('file_path')
+                                if not file_path:
+                                    file_path = payload.get('file_path')
+                        except Exception:
+                            pass
+                    if not file_path and job.research_id:
+                        from app.models.research_schema import ResearchFile
+                        files = db.query(ResearchFile).filter_by(research_id=job.research_id).order_by(ResearchFile.file_order).all()
+                        if files:
+                            index = request.args.get('file_index', 0, type=int) or 0
+                            if 0 <= index < len(files):
+                                file_path = files[index].file_path
+
+        # 3. Check ScanJob in report_repo
+        if not file_path:
+            scan_job = report_repo.get_scan_job(str(record_id))
+            if scan_job:
+                if scan_job.get('report_id'):
+                    return _resolve('report', scan_job['report_id'])
+
+        if file_path and Path(file_path).is_file():
+            return str(file_path), 200
+        return None, 404
     return None, 404
 
 
@@ -223,7 +282,7 @@ def source_report_evidence_viewer(record_id):
 @pdf_bp.route('/api/pdf/<kind>/<record_id>/<action>', methods=['GET', 'POST'])
 @require_permission(Permission.REPORT_VIEW)
 def view_pdf(kind, record_id, action):
-    if kind not in ('report', 'reference', 'part') or action not in ('info', 'page', 'highlights', 'export', 'locate', 'evidence-index'):
+    if kind not in ('report', 'reference', 'part', 'task') or action not in ('info', 'page', 'highlights', 'export', 'locate', 'evidence-index'):
         return jsonify(error='المستند غير متاح'), 404
     path = Path()
     try:
@@ -375,6 +434,53 @@ def _get_page_visual_lines(page):
     return page_lines
 
 
+def _merge_line_rects(rect_list, y_tol=3.5, x_gap=15.0):
+    """Merge horizontally contiguous glyph/word rectangles on the same line into unified spans.
+
+    Prevents letter-by-letter highlight fragmentation in Arabic PDFs while preserving
+    strict separation between adjacent vertical lines (even with descender touching).
+    """
+    if not rect_list:
+        return []
+    import fitz
+    lines = []
+    for r in [fitz.Rect(x) for x in rect_list]:
+        placed = False
+        r_mid = (r.y0 + r.y1) / 2.0
+        r_h = max(1.0, r.y1 - r.y0)
+        for line in lines:
+            line_y0 = min(b.y0 for b in line)
+            line_y1 = max(b.y1 for b in line)
+            line_mid = (line_y0 + line_y1) / 2.0
+            line_h = max(1.0, line_y1 - line_y0)
+            v_overlap = min(line_y1, r.y1) - max(line_y0, r.y0)
+            min_dim = min(r_h, line_h)
+            if v_overlap >= 0.45 * min_dim and abs(r_mid - line_mid) <= max(y_tol, 0.4 * min_dim):
+                line.append(r)
+                placed = True
+                break
+        if not placed:
+            lines.append([r])
+
+    merged = []
+    lines.sort(key=lambda l: min(b.y0 for b in l))
+    for line in lines:
+        line.sort(key=lambda b: b.x0)
+        curr = None
+        for b in line:
+            if curr is None:
+                curr = fitz.Rect(b)
+                continue
+            if b.x0 <= curr.x1 + x_gap:
+                curr |= b
+            else:
+                merged.append(curr)
+                curr = fitz.Rect(b)
+        if curr is not None:
+            merged.append(curr)
+    return merged
+
+
 def _get_text_rects(page, search_text, page_text=None, page_lines=None):
     """Shared helper: Find rectangles for search_text on page, handling Arabic normalization."""
     rects = []
@@ -385,7 +491,7 @@ def _get_text_rects(page, search_text, page_text=None, page_lines=None):
     try:
         found_rects = page.search_for(search_text)
         if found_rects:
-            return found_rects
+            return _merge_line_rects(found_rects)
     except Exception:
         pass
 
@@ -419,7 +525,7 @@ def _get_text_rects(page, search_text, page_text=None, page_lines=None):
         if found_shingle:
             continue
 
-    return rects
+    return _merge_line_rects(rects)
 
 
 def _get_segment_rects(segment, page, page_text=None, page_lines=None):
@@ -450,11 +556,11 @@ def _get_segment_rects(segment, page, page_text=None, page_lines=None):
         if not search_text or len(search_text.strip()) < 3:
             continue
         for rect in _get_text_rects(page, search_text, page_text, page_lines=page_lines):
-            key = tuple(round(float(value), 2) for value in (rect.x0, rect.y0, rect.x1, rect.y1))
+            key = tuple(round(float(value), 1) for value in (rect.x0, rect.y0, rect.x1, rect.y1))
             if key not in seen:
                 rects.append(rect)
                 seen.add(key)
-    return rects
+    return _merge_line_rects(rects)
 
 
 def _is_highlightable_evidence(segment):
@@ -510,7 +616,16 @@ def _infer_unpaged_evidence_pages(document, indexed_segments):
 
 def _get_evidence_index(kind, record_id, document):
     """Return a compact ordered index used to jump directly between matches."""
-    if kind != 'report':
+    if kind == 'task':
+        from app.models.schema import JobRecord
+        with base_repo.get_session() as db:
+            job = db.get(JobRecord, str(record_id))
+            if job and job.report_id:
+                record_id = job.report_id
+                kind = 'report'
+            else:
+                return jsonify(items=[], total=0)
+    elif kind != 'report':
         return jsonify(items=[], total=0)
 
     total_pages = len(document)
@@ -590,6 +705,13 @@ def _get_page_highlights(kind, record_id, page_number, page, total_pages):
             and _segment_page_number(segment, total_pages) is None
             and _segment_scope_matches(segment, evidence_scope)
         )
+    elif kind == 'task':
+        from app.models.schema import JobRecord
+        with base_repo.get_session() as db:
+            job = db.get(JobRecord, str(record_id))
+            if job and job.report_id:
+                return _get_page_highlights('report', job.report_id, page_number, page, total_pages)
+        return jsonify(highlights=[])
     else:
         return jsonify(highlights=[])
 

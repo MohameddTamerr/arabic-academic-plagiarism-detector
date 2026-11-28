@@ -23,7 +23,7 @@ class ControlCenterGUI:
     def __init__(self, controller: AppController, start_hidden: bool = True, root: Optional[tk.Tk] = None):
         self.controller = controller
         self.root = root if root is not None else tk.Tk()
-        self.root.title("لوحة إدارة النظام — System Administration Console")
+        self.root.title("RAASID | راصد — لوحة الإدارة والتشخيص")
         self.root.geometry("640x590")
         self.root.resizable(False, False)
 
@@ -44,6 +44,28 @@ class ControlCenterGUI:
 
         # إغلاق النافذة عبر (X) يخفيها إلى شريط المهام ولا يوقف المنظومة
         self.root.protocol("WM_DELETE_WINDOW", self.hide_admin_console)
+
+        def _poll_shutdown():
+            stop_file = self.controller.config_dir / 'request-native-stop'
+            if stop_file.exists():
+                try:
+                    stop_file.unlink()
+                except Exception:
+                    pass
+                try:
+                    self.controller.stop()
+                finally:
+                    self.root.destroy()
+                    sys.exit(0)
+            try:
+                self.root.after(200, _poll_shutdown)
+            except Exception:
+                pass
+
+        try:
+            self.root.after(200, _poll_shutdown)
+        except Exception:
+            pass
 
         # الإخفاء الافتراضي عند بدء التشغيل
         if start_hidden:
@@ -66,7 +88,7 @@ class ControlCenterGUI:
 
         title_lbl = tk.Label(
             header_frame,
-            text="⚙️ لوحة إدارة النظام والتشخيص",
+            text="لوحة إدارة راصد والتشخيص | RAASID",
             font=("Segoe UI", 15, "bold"),
             fg="white",
             bg="#0f172a"
@@ -90,7 +112,7 @@ class ControlCenterGUI:
         status_row = ttk.Frame(status_card)
         status_row.pack(fill=tk.X, pady=2)
         ttk.Label(status_row, text="حالة الخادم:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        self.lbl_status = ttk.Label(status_row, text="🟢 خادم الإنتاج يعمل وجاهز لاستقبال الطلبات (Online)", font=("Segoe UI", 9), foreground="#059669")
+        self.lbl_status = ttk.Label(status_row, text="خادم الإنتاج يعمل وجاهز لاستقبال الطلبات (متصل / Online)", font=("Segoe UI", 9), foreground="#059669")
         self.lbl_status.pack(side=tk.LEFT, padx=(8, 0))
 
         # صف الخادم والمنفذ
@@ -113,7 +135,7 @@ class ControlCenterGUI:
         paths_card = ttk.LabelFrame(main_frame, text=" التخزين المحلي والبيانات ", padding="10 6 10 6")
         paths_card.pack(fill=tk.X, pady=(0, 10))
 
-        ttk.Label(paths_card, text="📁 تخزين البيانات المحلي: نشط ومحمي (Local Data Storage: Active)", font=("Segoe UI", 9, "bold"), foreground="#0f766e").pack(anchor=tk.W)
+        ttk.Label(paths_card, text="تخزين البيانات المحلي: نشط ومحمي (Local Data Storage: Active)", font=("Segoe UI", 9, "bold"), foreground="#0f766e").pack(anchor=tk.W)
         ttk.Label(paths_card, text="قاعدة البيانات: SQLite معزولة ومستدامة محلياً بنمط WAL الآمن", font=("Segoe UI", 8), foreground="#475569").pack(anchor=tk.W, pady=(1, 0))
 
         # قسم الإجراءات الإدارية
@@ -123,7 +145,7 @@ class ControlCenterGUI:
         # أزرار الإجراءات
         btn_browser = tk.Button(
             actions_frame,
-            text="🌐 فتح المنظومة في المتصفح",
+            text="فتح المنظومة في المتصفح",
             font=("Segoe UI", 9, "bold"),
             bg="#2563eb",
             fg="white",
@@ -138,7 +160,7 @@ class ControlCenterGUI:
 
         btn_logs = tk.Button(
             actions_frame,
-            text="📁 فتح مجلد السجلات",
+            text="فتح مجلد السجلات",
             font=("Segoe UI", 9),
             bg="#f1f5f9",
             fg="#0f172a",
@@ -151,7 +173,7 @@ class ControlCenterGUI:
 
         btn_backup = tk.Button(
             actions_frame,
-            text="💾 إنشاء نسخة احتياطية فورية",
+            text="إنشاء نسخة احتياطية فورية",
             font=("Segoe UI", 9),
             bg="#f1f5f9",
             fg="#0f172a",
@@ -164,7 +186,7 @@ class ControlCenterGUI:
 
         btn_diag = tk.Button(
             actions_frame,
-            text="📦 تصدير حزمة التشخيص",
+            text="تصدير حزمة التشخيص",
             font=("Segoe UI", 9),
             bg="#f1f5f9",
             fg="#0f172a",
@@ -177,7 +199,7 @@ class ControlCenterGUI:
 
         btn_errors = tk.Button(
             actions_frame,
-            text="⚠️ عرض الأخطاء الحديثة",
+            text="عرض سجل الأخطاء الحديثة",
             font=("Segoe UI", 9),
             bg="#fef2f2",
             fg="#991b1b",
@@ -190,7 +212,7 @@ class ControlCenterGUI:
 
         btn_hide = tk.Button(
             actions_frame,
-            text="🔒 إخفاء اللوحة إلى شريط المهام",
+            text="إخفاء اللوحة إلى شريط المهام",
             font=("Segoe UI", 9),
             bg="#f8fafc",
             fg="#334155",
@@ -204,7 +226,7 @@ class ControlCenterGUI:
         # زر إيقاف المنظومة الكامل
         btn_exit = tk.Button(
             main_frame,
-            text="🛑 إيقاف وإغلاق المنظومة بالكامل (Exit System)",
+            text="إيقاف وإغلاق المنظومة بالكامل (Exit System)",
             font=("Segoe UI", 9, "bold"),
             bg="#dc2626",
             fg="white",
@@ -240,7 +262,7 @@ class ControlCenterGUI:
     def show_status_dialog(self):
         """عرض بطاقة سريعة لحالة الجاهزية من شريط المهام."""
         msg = (
-            f"🟢 منظومة فحص الاستلال الأكاديمي تعمل بنجاح\n\n"
+            f"منظومة راصد لفحص التشابه النصي والاقتباس العلمي تعمل بنجاح\n\n"
             f"الرابط المحلي: http://127.0.0.1:{self.controller.port}\n"
             f"خادم الإنتاج: Waitress WSGI (3.0.2)\n"
             f"عدد عمال الفحص: {self.controller.num_workers} عمال نشطين\n"
@@ -335,13 +357,13 @@ class ControlCenterGUI:
             parent=self.root
         )
         if confirm:
-            self.lbl_status.config(text="🟡 جاري حفظ البيانات والإيقاف بأمان...", foreground="#d97706")
+            self.lbl_status.config(text="جارٍ حفظ البيانات والإيقاف بأمان...", foreground="#d97706")
             self.root.update()
             try:
                 self.controller.stop()
             except Exception:
                 detail = self.controller.shutdown_detail
-                self.lbl_status.config(text='🟡 إيقاف غير مكتمل — أعد المحاولة بعد انتهاء المعالجة', foreground='#d97706')
+                self.lbl_status.config(text='إيقاف غير مكتمل — أعد المحاولة بعد انتهاء المعالجة', foreground='#d97706')
                 messagebox.showwarning('إيقاف غير مكتمل', detail, parent=self.root)
                 return
             self.root.destroy()

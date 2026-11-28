@@ -120,8 +120,9 @@ def test_ai_status_message_complies_with_fail_closed_contract(template_html):
     """Report JS never fabricates AI percentages and shows unvalidated status by default."""
     assert "غير متاح — لا يوجد نموذج مدقق" in template_html
     assert "غير مدقق أكاديمياً" in template_html
-    assert "تعذر تحليل الكتابة بالذكاء الاصطناعي" in template_html
-    assert "report.ai_analysis.reason === 'analysis_error'" in template_html
+    assert "const expAi = report.experimental_ai_analysis;" in template_html
+    assert "expAi && expAi.status !== 'completed'" in template_html
+    assert "expAi.limitations || 'تعذر التحليل التجريبي للكتابة'" in template_html
 
 
 # ─── TASK 9: Preservation of Core Workflows & Interfaces ─────────────────────
@@ -142,3 +143,11 @@ def test_thesis_multi_part_and_backup_interfaces_preserved(template_html):
     assert 'id="view-theses"' in template_html
     assert 'id="view-users"' in template_html
     assert 'id="view-audit"' in template_html
+
+
+def test_homepage_ai_availability_does_not_claim_unvalidated_detector_ready(template_html):
+    badge = re.search(r'<span id="dash-status-ai"[^>]*>(.*?)</span>', template_html, re.S)
+    assert badge is not None
+    assert 'لا يوجد نموذج مدقق' in badge.group(1)
+    assert 'جاهز' not in badge.group(1)
+    assert 'id="toggle-ai-research" disabled' in template_html

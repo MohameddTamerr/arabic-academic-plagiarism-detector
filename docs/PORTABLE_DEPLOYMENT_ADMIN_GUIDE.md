@@ -1,3 +1,5 @@
+> **Phase 1 authority (17 November 2026):** Follow [PHASE1_INSTALLATION.md](PHASE1_INSTALLATION.md) and [PHASE1_ACCEPTANCE.md](PHASE1_ACCEPTANCE.md). Older launch commands, package inventories and LAN instructions below are historical; they do not approve this single-PC release.
+
 # دليل النشر والتشغيل المحمول لمسؤولي تقنية المعلومات
 ## Portable Offline Deployment & IT Administration Guide
 

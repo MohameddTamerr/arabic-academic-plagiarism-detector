@@ -22,7 +22,6 @@ from app.models.schema import LegacyReport, Document
 from app.services import audit_service, job_queue_service, report_integrity_service
 from app.services.job_queue_service import JobType
 from plagiarism_detector.ai_detection.analysis import public_ai_analysis
-from plagiarism_detector.reporting.report_builder import analyze_academic_document
 from app.services.self_match_service import reference_ids_for_work
 from plagiarism_detector.extraction.page_extractor import extract_document_pages
 from plagiarism_detector.reporting.page_allowance import compute_source_allowance
@@ -146,6 +145,8 @@ def _execute_part_scan(task_id: str, part_id: int):
             return
 
         report_repo.update_scan_job(task_id, status='running', progress=60, stage='جاري مطابقة النصوص واكتشاف الشواهد...')
+
+        from plagiarism_detector.reporting.report_builder import analyze_academic_document
 
         report = analyze_academic_document(
             raw_text=raw_text,

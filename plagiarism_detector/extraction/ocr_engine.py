@@ -7,6 +7,7 @@
 """
 
 import os
+import sys
 import time
 import json
 import uuid
@@ -14,14 +15,20 @@ import shutil
 import hashlib
 import logging
 import threading
+import subprocess
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
 
 import config
+from plagiarism_detector.scan_timing import stage, timed
 
 logger = logging.getLogger(__name__)
+
+# تقييد خيوط OpenMP لمنع التنافس على المعالج أثناء تشغيل Tesseract
+os.environ.setdefault('OMP_NUM_THREADS', '1')
+os.environ.setdefault('OMP_THREAD_LIMIT', '1')
 
 # حماية داخلية لتنفيذ Tesseract على مستوى خيوط العملية الواحدة (Intra-Process Thread Semaphore)
 _OCR_SEMAPHORE = threading.Semaphore(getattr(config, 'MAX_CONCURRENT_OCR_JOBS', 1))
@@ -71,7 +78,7 @@ class CrossProcessOcrLock:
 
     def acquire(self, blocking: bool = True, timeout_seconds: Optional[float] = None, poll_interval: float = 0.05) -> bool:
         max_timeout = timeout_seconds if timeout_seconds is not None else self.timeout_seconds
-        start_time = time.time()
+        start_time = time.monotonic()
         while True:
             for candidate in self._lock_candidates:
                 self.lock_file = candidate
@@ -95,7 +102,7 @@ class CrossProcessOcrLock:
                 except (FileExistsError, OSError):
                     continue
 
-            if not blocking or time.time() - start_time > max_timeout:
+            if not blocking or time.monotonic() - start_time >= max_timeout:
                 return False
             time.sleep(poll_interval)
 
@@ -235,6 +242,11 @@ def find_tessdata_dir(ocr_mode: str = OCR_MODE_ACCURATE) -> Path | None:
 
 def find_tesseract_cmd() -> str | None:
     """البحث التلقائي عن مسار tesseract.exe على نظام ويندوز."""
+    if sys.platform == 'win32' and getattr(sys, 'frozen', False):
+        bundled = Path(sys.executable).resolve().parent / 'OCR_Runtime' / 'tesseract.exe'
+        if bundled.is_file():
+            return str(bundled)
+
     # 1. فحص المتغير البيئي PATH
     cmd = shutil.which('tesseract')
     if cmd and os.path.exists(cmd):
@@ -279,7 +291,11 @@ def check_ocr_availability(ocr_mode: str = OCR_MODE_ACCURATE) -> dict:
         # pytesseract's --list-langs wrapper mis-parses custom tessdata paths on
         # some Windows builds. The packaged model files are authoritative here;
         # the engine itself is exercised separately by get_tesseract_version.
-        pytesseract.get_tesseract_version()
+        subprocess.run(
+            [cmd, '--version'], check=True, timeout=10,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
         langs = sorted(path.stem for path in tessdata_dir.glob('*.traineddata'))
         has_arabic = ('ara' in langs) or ('Arabic' in langs)
         return {
@@ -352,10 +368,43 @@ def _write_ocr_cache(cache_path: Path | None, text: str) -> None:
             pass
 
 
+class OcrPageError(RuntimeError):
+    """A safe error code returned to the extraction pipeline."""
+
+
+def _tesseract_output(pytesseract, image, status, languages, *, tsv=False):
+    tessdata = status.get('tessdata_path')
+    cfg = f'--tessdata-dir {tessdata} ' if tessdata else ''
+    timeout = config.OCR_PAGE_TIMEOUT_SECONDS
+    if tessdata and sys.platform == 'win32' and any(char.isspace() for char in tessdata):
+        # pytesseract splits its config string before quoting Windows argv.
+        # Pass the tessdata directory as one argument when it contains spaces.
+        with pytesseract.pytesseract.save(image) as (_, input_file):
+            args = [status['cmd_path'], input_file, 'stdout', '-l', languages,
+                    '--tessdata-dir', tessdata, '--oem', '1', '--psm', '3']
+            if tsv:
+                args.extend(['-c', 'tessedit_create_tsv=1', '-c', 'tessedit_create_txt=0'])
+            env = dict(os.environ)
+            env['OMP_NUM_THREADS'] = '1'
+            env['OMP_THREAD_LIMIT'] = '1'
+            result = subprocess.run(args, check=True, timeout=timeout, capture_output=True,
+                                    creationflags=subprocess.CREATE_NO_WINDOW, env=env)
+        output = result.stdout.decode('utf-8')
+        return pytesseract.pytesseract.file_to_dict(output.replace('\r\n', '\n'), '\t', -1) if tsv else output
+    if tsv:
+        return pytesseract.image_to_data(image, lang=languages, config=f'{cfg}--oem 1 --psm 3',
+                                         output_type=pytesseract.Output.DICT, timeout=timeout)
+    return pytesseract.image_to_string(image, lang=languages, config=f'{cfg}--oem 1 --psm 3',
+                                       timeout=timeout)
+
+
+@timed('ocr_page', announce=True)
 def ocr_page_pixmap(
     pixmap_or_image,
     languages: str = 'ara+eng',
     ocr_mode: str = OCR_MODE_ACCURATE,
+    *,
+    report_failure: bool = False,
 ) -> str:
     """
     تنفيذ OCR على صورة صفحة واحدة فقط، مع معالجة الأخطاء بأمان.
@@ -392,34 +441,49 @@ def ocr_page_pixmap(
 
         # Grayscale improves old, textured Arabic periodicals while keeping the
         # operation light enough for very large PDFs.
-        image = ImageOps.grayscale(image)
-        cache_path = _ocr_cache_path(image_bytes, languages, image_identity, mode)
-        cached_text = _read_ocr_cache(cache_path)
+        with stage('ocr_image_preprocessing', width=image.width, height=image.height):
+            image = ImageOps.grayscale(image)
+        with stage('ocr_cache') as timing:
+            cache_path = _ocr_cache_path(image_bytes, languages, image_identity, mode)
+            cached_text = _read_ocr_cache(cache_path)
+            timing['hit'] = cached_text is not None
         if cached_text is not None:
             logger.debug("تم استخدام نتيجة OCR محفوظة لصفحة متطابقة.")
             return cached_text
 
-        with _OCR_SEMAPHORE:
-            timeout = getattr(config, 'OCR_LOCK_TIMEOUT_SECONDS', 60)
+        timeout = getattr(config, 'OCR_LOCK_TIMEOUT_SECONDS', 60)
+        with stage('ocr_local_slot_wait'):
+            acquired = _OCR_SEMAPHORE.acquire(timeout=timeout)
+        if not acquired:
+            raise OcrPageError('ocr_slot_timeout')
+        try:
             ocr_lock = CrossProcessOcrLock(owner=f"ocr_proc_{os.getpid()}", timeout_seconds=timeout)
-            if not ocr_lock.acquire(blocking=True, timeout_seconds=timeout):
-                logger.warning("تعذر حجز فتحة تشغيل OCR عبر العمليات ضمن المهلة المحددة (Cross-Process OCR Slot Timeout).")
-                return ''
+            with stage('ocr_process_slot_wait'):
+                acquired = ocr_lock.acquire(blocking=True, timeout_seconds=timeout)
+            if not acquired:
+                raise OcrPageError('ocr_slot_timeout')
             try:
-                tessdata_path = status.get('tessdata_path')
-                tessdata_config = f'--tessdata-dir {tessdata_path} ' if tessdata_path else ''
-                text = pytesseract.image_to_string(
-                    image,
-                    lang=languages,
-                    config=f'{tessdata_config}--oem 1 --psm 3'
-                )
+                with stage('arabic_ocr_inference', announce=True):
+                    text = _tesseract_output(pytesseract, image, status, languages)
                 result = text.strip()
                 _write_ocr_cache(cache_path, result)
                 return result
             finally:
                 ocr_lock.release()
+        finally:
+            _OCR_SEMAPHORE.release()
     except Exception as e:
-        logger.warning(f"فشل أثناء إجراء OCR للصفحة: {e}")
+        if isinstance(e, OcrPageError):
+            reason = str(e)
+        elif isinstance(e, subprocess.TimeoutExpired) or (
+            isinstance(e, RuntimeError) and str(e) == 'Tesseract process timeout'
+        ):
+            reason = 'ocr_inference_timeout'
+        else:
+            reason = 'ocr_inference_error'
+        logger.warning('OCR page failed (%s)', reason)
+        if report_failure:
+            raise OcrPageError(reason) from None
         return ''
 
 
@@ -446,10 +510,13 @@ def ocr_page_pixmap_with_words(pixmap_or_image, languages: str = 'ara+eng',
         elif hasattr(pixmap_or_image, 'tobytes'): image = Image.open(io.BytesIO(pixmap_or_image.tobytes('png')))
         else: return empty
         image = ImageOps.grayscale(image)
-        cfg = f"--tessdata-dir {status.get('tessdata_path')} " if status.get('tessdata_path') else ''
-        with _OCR_SEMAPHORE:
+        if not _OCR_SEMAPHORE.acquire(timeout=config.OCR_LOCK_TIMEOUT_SECONDS):
+            return empty
+        try:
             with CrossProcessOcrLock(owner=f"ocr_tsv_{os.getpid()}", timeout_seconds=getattr(config, 'OCR_LOCK_TIMEOUT_SECONDS', 60)) as lock:
-                data = pytesseract.image_to_data(image, lang=languages, config=f'{cfg}--oem 1 --psm 3', output_type=pytesseract.Output.DICT)
+                data = _tesseract_output(pytesseract, image, status, languages, tsv=True)
+        finally:
+            _OCR_SEMAPHORE.release()
         words=[]; pieces=[]; offset=0
         for i, raw in enumerate(data.get('text', [])):
             text = (raw or '').strip()

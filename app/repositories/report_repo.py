@@ -13,6 +13,7 @@ from typing import Optional, Tuple
 from sqlalchemy import desc, func, or_
 
 from app.repositories.base_repo import get_session
+from plagiarism_detector.scan_timing import timed
 from app.models.schema import LegacyReport, ScanJob, Match
 from app.workflow.statuses import (
     ScanStatus, ReviewStatus, SCAN_STATUS_LABELS_AR, REVIEW_STATUS_LABELS_AR,
@@ -23,6 +24,7 @@ from plagiarism_detector.preprocessing.normalizer import normalize_light, normal
 logger = logging.getLogger(__name__)
 
 
+@timed('report_persistence', announce=True)
 def save_report(
     report_id: str,
     title: str,
@@ -109,6 +111,33 @@ def save_report(
                 artifact_status='draft'
             )
             session.add(rep)
+
+
+def get_report_scope(report_id: str, *, preview=False) -> Optional[dict]:
+    # Fetch preview metadata without materializing report evidence.
+    with get_session() as session:
+        if session.get_bind().dialect.name != 'sqlite':
+            return get_report(report_id)
+        from sqlalchemy import case
+        payload = case((func.json_valid(LegacyReport.report_json) == 1, LegacyReport.report_json), else_='{}')
+        fields = [
+            LegacyReport.category,
+            func.json_extract(payload, '$.department').label('department'),
+        ]
+        if preview:
+            fields.extend([
+                LegacyReport.file_path, LegacyReport.research_id,
+                func.json_extract(payload, '$.final_file_path').label('final_file_path'),
+                func.json_extract(payload, '$.thesis_part_id').label('thesis_part_id'),
+                func.json_extract(payload, '$.files').label('files'),
+            ])
+        row = session.query(*fields).filter(LegacyReport.id == report_id).first()
+        if row is None:
+            return None
+        data = dict(row._mapping)
+        if preview and data['files']:
+            data['files'] = json.loads(data['files'])
+        return data
 
 
 def get_report(report_id: str) -> Optional[dict]:
@@ -335,18 +364,53 @@ def set_report_status(report_id: str, status: str) -> bool:
     return success
 
 
+def reconcile_orphan_reports():
+    """مزامنة أي تقارير تاريخية ليس لها سجل Research مقابل لضمان استدامة وشمولية الأرشيف."""
+    try:
+        from app.models.research_schema import Research
+        from app.services import reference_service
+        with get_session() as session:
+            orphans = (
+                session.query(LegacyReport)
+                .outerjoin(Research, Research.report_id == LegacyReport.id)
+                .filter(Research.id == None)
+                .all()
+            )
+            if orphans:
+                for rep in orphans:
+                    ref_num = reference_service.get_next_research_reference()
+                    res = Research(
+                        reference_number=ref_num,
+                        title=rep.title or 'بحث غير مسمى',
+                        author=rep.author or 'غير محدد',
+                        created_at=rep.created_at,
+                        report_id=rep.id,
+                        scan_status='completed',
+                        review_status=rep.review_status or 'pending_review',
+                    )
+                    session.add(res)
+                session.commit()
+    except Exception as e:
+        logger.warning(f"تنبيه أثناء مزامنة سجلات الأبحاث التاريخية: {e}")
+
+
 def get_reports_stats() -> dict:
-    """حساب إحصائيات لوحة التحكم بناءً على حالات المراجعة الصريحة (Review Status)."""
+    """حساب إحصائيات لوحة التحكم بناءً على حالات المراجعة الصريحة والأبحاث المسجلة كافة."""
     with get_session() as session:
+        from app.models.research_schema import Research
+        total_researches = session.query(Research).count()
         total_scans = session.query(LegacyReport).count()
         avg_plagiarism = session.query(func.avg(LegacyReport.overall_pct)).scalar() or 0.0
         preliminary_count = session.query(LegacyReport).filter(LegacyReport.review_status == ReviewStatus.PRELIMINARY_ACCEPTED.value).count()
         final_count = session.query(LegacyReport).filter(LegacyReport.review_status == ReviewStatus.FINAL_ACCEPTED.value).count()
         rejected_count = session.query(LegacyReport).filter(LegacyReport.review_status == ReviewStatus.REJECTED.value).count()
         pending_count = session.query(LegacyReport).filter(LegacyReport.review_status == ReviewStatus.PENDING_REVIEW.value).count()
+        active_jobs_count = session.query(Research).filter(Research.scan_status.in_(['queued', 'running', 'processing'])).count()
 
         return {
-            'total_scans': total_scans,
+            'total_scans': max(total_researches, total_scans),
+            'completed_scans': total_scans,
+            'active_jobs_count': active_jobs_count,
             'avg_plagiarism': round(float(avg_plagiarism), 1),
             'preliminary_count': preliminary_count,
             'final_count': final_count,
@@ -356,32 +420,48 @@ def get_reports_stats() -> dict:
 
 
 def get_recent_reports(limit: int = 10) -> list[dict]:
-    """استرجاع أحدث التقارير المفحوصة متضمنة الرقم المرجعي وحالتي الفحص والتحكيم باستعلام واحد مدمج."""
+    """استرجاع أحدث الأبحاث والتقارير متضمنة الرقم المرجعي وحالتي الفحص والتحكيم حتى أثناء التنفيذ."""
     from app.models.research_schema import Research
     with get_session() as session:
         rows = (
-            session.query(LegacyReport, Research.reference_number)
-            .outerjoin(Research, Research.report_id == LegacyReport.id)
-            .order_by(desc(LegacyReport.created_at))
+            session.query(Research, LegacyReport)
+            .outerjoin(LegacyReport, LegacyReport.id == Research.report_id)
+            .order_by(Research.created_at.desc(), Research.id.desc())
             .limit(limit)
             .all()
         )
+        # Synchronous scans and older reports may have no research record.
+        standalone = (
+            session.query(LegacyReport)
+            .filter(LegacyReport.research_id.is_(None))
+            .filter(~session.query(Research.id).filter(Research.report_id == LegacyReport.id).exists())
+            .order_by(LegacyReport.created_at.desc(), LegacyReport.id.desc())
+            .limit(limit)
+            .all()
+        )
+        candidates = [(res, report) for res, report in rows] + [(None, report) for report in standalone]
+        candidates.sort(key=lambda pair: (pair[0] or pair[1]).created_at or datetime.min, reverse=True)
+
         result = []
-        for r, ref_no in rows:
-            scan_st = r.scan_status or 'completed'
-            rev_st = r.review_status or 'pending_review'
+        for res, r in candidates[:limit]:
+            scan_st = (res.scan_status if res else None) or (r.scan_status if r else None) or 'completed'
+            rev_st = (res.review_status if res else None) or (r.review_status if r else None) or 'pending_review'
+            created_at = (res.created_at if res else None) or (r.created_at if r else None)
             result.append({
-                'id': r.id,
-                'reference_number': ref_no or '',
-                'title': r.title,
-                'author': r.author or 'غير محدد',
-                'created_at': r.created_at.strftime('%Y-%m-%d %H:%M') if r.created_at else '',
-                'overall_pct': r.overall_pct,
-                'status': r.status or derive_legacy_status(scan_st, rev_st),
+                'id': r.id if r else (res.report_id or ''),
+                'scan_job_id': (res.scan_job_id or '') if res else '',
+                'research_id': res.id if res else None,
+                'reference_number': (res.reference_number or '') if res else '',
+                'title': (res.title if res else None) or (r.title if r else None) or 'بحث جديد',
+                'author': (res.author if res else None) or (r.author if r else None) or 'غير محدد',
+                'created_at': created_at.strftime('%Y-%m-%d %H:%M') if created_at else '',
+                'overall_pct': r.overall_pct if r else 0.0,
+                'status': r.status if r else derive_legacy_status(scan_st, rev_st),
                 'scan_status': scan_st,
                 'review_status': rev_st,
                 'scan_status_label': SCAN_STATUS_LABELS_AR.get(scan_st, scan_st),
-                'review_status_label': REVIEW_STATUS_LABELS_AR.get(rev_st, rev_st)
+                'review_status_label': REVIEW_STATUS_LABELS_AR.get(rev_st, rev_st),
+                'has_report': bool(r and r.id)
             })
         return result
 
@@ -621,33 +701,36 @@ def search_reports(
     offset: int = 0,
     limit: int = 25
 ) -> tuple[list[dict], int]:
-    """استعلام مقسم ومحسن للتقارير الأكاديمية المفحوصة مع بيانات المرجع."""
+    """استعلام مقسم وموحد لكافة الأبحاث والتقارير الأكاديمية (سواء مكتملة، قيد التنفيذ، منقطعة، أو ملغاة)."""
     from app.models.research_schema import Research
     from app.utils.search_normalizer import normalize_search_query
-    from sqlalchemy import or_
+    from sqlalchemy import or_, desc, asc
 
     with get_session() as session:
         q = (
-            session.query(LegacyReport, Research.reference_number)
-            .outerjoin(Research, Research.report_id == LegacyReport.id)
+            session.query(Research, LegacyReport)
+            .outerjoin(LegacyReport, LegacyReport.id == Research.report_id)
         )
 
         if review_status and review_status != 'all':
-            q = q.filter(LegacyReport.review_status == review_status)
+            q = q.filter(Research.review_status == review_status)
         if scan_status and scan_status != 'all':
-            q = q.filter(LegacyReport.scan_status == scan_status)
+            if scan_status in ('running', 'processing'):
+                q = q.filter(Research.scan_status.in_(['running', 'processing']))
+            else:
+                q = q.filter(Research.scan_status == scan_status)
 
         if date_from:
             try:
                 dt_from = datetime.strptime(date_from[:10], '%Y-%m-%d')
-                q = q.filter(LegacyReport.created_at >= dt_from)
+                q = q.filter(Research.created_at >= dt_from)
             except ValueError:
                 pass
         if date_to:
             try:
                 dt_to = datetime.strptime(date_to[:10], '%Y-%m-%d')
                 dt_to = dt_to.replace(hour=23, minute=59, second=59)
-                q = q.filter(LegacyReport.created_at <= dt_to)
+                q = q.filter(Research.created_at <= dt_to)
             except ValueError:
                 pass
 
@@ -655,22 +738,24 @@ def search_reports(
             clean_q = normalize_search_query(query)
             q = q.filter(
                 or_(
-                    LegacyReport.title.ilike(f"%{clean_q}%"),
-                    LegacyReport.author.ilike(f"%{clean_q}%"),
+                    Research.title.ilike(f"%{clean_q}%"),
+                    Research.author.ilike(f"%{clean_q}%"),
                     Research.reference_number.ilike(f"%{clean_q}%"),
-                    LegacyReport.id.ilike(f"%{clean_q}%")
+                    Research.report_id.ilike(f"%{clean_q}%"),
+                    Research.scan_job_id.ilike(f"%{clean_q}%")
                 )
             )
 
         total_count = q.order_by(None).count()
 
         sort_map = {
-            'created_at': LegacyReport.created_at,
-            'title': LegacyReport.title,
+            'created_at': Research.created_at,
+            'title': Research.title,
             'overall_pct': LegacyReport.overall_pct,
-            'review_status': LegacyReport.review_status
+            'review_status': Research.review_status,
+            'scan_status': Research.scan_status
         }
-        sort_col = sort_map.get(sort_field, LegacyReport.created_at)
+        sort_col = sort_map.get(sort_field, Research.created_at)
         if order_direction == 'asc':
             q = q.order_by(sort_col.asc())
         else:
@@ -679,22 +764,27 @@ def search_reports(
         rows = q.offset(offset).limit(limit).all()
 
         items = []
-        for r, ref_no in rows:
-            scan_st = r.scan_status or 'completed'
-            rev_st = r.review_status or 'pending_review'
+        for res, r in rows:
+            scan_st = res.scan_status or (r.scan_status if r else 'completed')
+            rev_st = res.review_status or (r.review_status if r else 'pending_review')
+            rep_id = r.id if r else (res.report_id or '')
+            job_id = res.scan_job_id or (r.scan_execution_id if r else '')
             items.append({
-                'id': r.id,
-                'reference_number': ref_no or '',
-                'title': r.title,
-                'author': r.author or 'غير محدد',
-                'created_at': r.created_at.strftime('%Y-%m-%d %H:%M') if r.created_at else '',
-                'date': r.created_at.strftime('%Y-%m-%d %H:%M') if r.created_at else '',
-                'overall_pct': r.overall_pct,
-                'status': r.status or derive_legacy_status(scan_st, rev_st),
+                'id': rep_id,
+                'scan_job_id': job_id,
+                'research_id': res.id,
+                'reference_number': res.reference_number or '',
+                'title': res.title or (r.title if r else 'بحث جديد'),
+                'author': res.author or (r.author if r else 'غير محدد'),
+                'created_at': res.created_at.strftime('%Y-%m-%d %H:%M') if res.created_at else (r.created_at.strftime('%Y-%m-%d %H:%M') if r and r.created_at else ''),
+                'date': res.created_at.strftime('%Y-%m-%d %H:%M') if res.created_at else (r.created_at.strftime('%Y-%m-%d %H:%M') if r and r.created_at else ''),
+                'overall_pct': r.overall_pct if r else 0.0,
+                'status': r.status if r else derive_legacy_status(scan_st, rev_st),
                 'scan_status': scan_st,
                 'review_status': rev_st,
                 'scan_status_label': SCAN_STATUS_LABELS_AR.get(scan_st, scan_st),
-                'review_status_label': REVIEW_STATUS_LABELS_AR.get(rev_st, rev_st)
+                'review_status_label': REVIEW_STATUS_LABELS_AR.get(rev_st, rev_st),
+                'has_report': bool(r and r.id)
             })
 
         return items, total_count
@@ -882,6 +972,10 @@ def get_report_summary(report_id: str) -> Optional[dict]:
             'cited_pct': cited_p,
             'excluded_similarity': cited_p,
             'total_words': full_data.get('total_words', 0),
+            'eligible_words': full_data.get('eligible_words', full_data.get('coverage_denominator_tokens', 0)),
+            'excluded_words': full_data.get('excluded_words', max(0, full_data.get('total_words', 0) - full_data.get('eligible_words', full_data.get('coverage_denominator_tokens', 0)))),
+            'matched_eligible_words': full_data.get('matched_eligible_words', full_data.get('coverage_numerator_tokens', 0)),
+            'primary_similarity_pct': full_data.get('primary_similarity_pct', overall_p),
             'copied_words': full_data.get('copied_words', 0),
             'paraphrase_words': full_data.get('paraphrased_words', full_data.get('paraphrase_words', 0)),
             'cited_words': full_data.get('cited_words', 0),
@@ -915,6 +1009,9 @@ def get_report_summary(report_id: str) -> Optional[dict]:
             'cheating': full_data.get('cheating', {}),
             'page_limit_alert': full_data.get('page_limit_alert', {}),
             'ai_analysis': full_data.get('ai_analysis', {}),
+            'experimental_ai_analysis': full_data.get('experimental_ai_analysis'),
+            'academic_sections': full_data.get('academic_sections', []),
+            'academic_exclusions': full_data.get('academic_exclusions'),
             'plagiarism_analysis': full_data.get('plagiarism_analysis', {'status': rep.scan_status or 'completed'}),
             'settings_snapshot': full_data.get('settings_snapshot', {}),
             'is_combined_thesis': full_data.get('is_combined_thesis', False),
@@ -923,6 +1020,9 @@ def get_report_summary(report_id: str) -> Optional[dict]:
             'part_summaries': full_data.get('part_summaries', []),
             'file_count': full_data.get('file_count', 1),
             'file_names': full_data.get('file_names', []),
+            'file_page_ranges': full_data.get('file_page_ranges', []),
+            'publication_year': full_data.get('publication_year'),
+            'department': full_data.get('department'),
             'ocr_mode': full_data.get('ocr_mode', 'accurate'),
             'research_id': rep.research_id,
             'scan_execution_id': rep.scan_execution_id or rep.id,
@@ -1167,15 +1267,25 @@ def get_report_sources_paginated(
     page_size = max(1, min(int(page_size or 25), 100))
 
     with get_session() as session:
-        rep = session.query(LegacyReport).filter(LegacyReport.id == report_id).first()
-        if not rep:
-            return {'items': [], 'total_items': 0, 'total_count': 0, 'total_pages': 0, 'page': page, 'page_size': page_size}
+        source_column = LegacyReport.report_json
+        sqlite = session.get_bind().dialect.name == 'sqlite'
+        if sqlite:
+            from sqlalchemy import case
+            source_column = case(
+                (func.json_valid(LegacyReport.report_json) == 1,
+                 func.json_extract(LegacyReport.report_json, '$.sources')),
+                else_='[]',
+            )
+        stored = session.query(source_column).filter(LegacyReport.id == report_id).scalar()
         try:
-            full_data = json.loads(rep.report_json)
-        except Exception:
-            return {'items': [], 'total_items': 0, 'total_count': 0, 'total_pages': 0, 'page': page, 'page_size': page_size}
+            sources = json.loads(stored or ('[]' if sqlite else '{}'))
+            if not sqlite:
+                sources = sources.get('sources', [])
+            if not isinstance(sources, list):
+                sources = []
+        except (TypeError, ValueError):
+            sources = []
 
-        sources = full_data.get('sources', [])
         for s in sources:
             if 'match_count' not in s:
                 s['match_count'] = s.get('matches_count', s.get('matched_words', 1))

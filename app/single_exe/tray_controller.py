@@ -125,7 +125,7 @@ class TrayController:
             class_atom = win32gui.RegisterClass(wc)
             self.hwnd = win32gui.CreateWindow(
                 class_atom,
-                "Arabic Plagiarism Detector Tray Window",
+                "RAASID | راصد Tray Window",
                 win32con.WS_OVERLAPPED | win32con.WS_SYSMENU,
                 0, 0, win32con.CW_USEDEFAULT, win32con.CW_USEDEFAULT,
                 0, 0, hinst, None
@@ -179,16 +179,16 @@ class TrayController:
         menu = win32gui.CreatePopupMenu()
 
         # بناء عناصر القائمة
-        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_OPEN_SYSTEM, "🌐  فتح المنظومة في المتصفح (Open System)")
-        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_SYSTEM_STATUS, "📊  حالة النظام والجاهزية (System Status)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_OPEN_SYSTEM, "فتح المنظومة في المتصفح (Open System)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_SYSTEM_STATUS, "حالة النظام والجاهزية (System Status)")
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
-        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_OPEN_LOGS, "📁  فتح مجلد السجلات (Open Logs)")
-        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_CREATE_BACKUP, "💾  إنشاء نسخة احتياطية فورية (Create Backup)")
-        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_CREATE_DIAGNOSTIC, "📦  تصدير حزمة التشخيص (Diagnostic Package)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_OPEN_LOGS, "فتح مجلد السجلات (Open Logs)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_CREATE_BACKUP, "إنشاء نسخة احتياطية فورية (Create Backup)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_CREATE_DIAGNOSTIC, "تصدير حزمة التشخيص (Diagnostic Package)")
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
-        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_ADMIN_CONSOLE, "⚙️  لوحة إدارة النظام (Admin Control Center)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_ADMIN_CONSOLE, "لوحة إدارة المنظومة (Admin Control Center)")
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
-        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_EXIT_SYSTEM, "🛑  إنهاء وإغلاق المنظومة (Exit System)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, self.ID_EXIT_SYSTEM, "إنهاء وإغلاق المنظومة (Exit System)")
 
         pos = win32gui.GetCursorPos()
         win32gui.SetForegroundWindow(self.hwnd)
@@ -236,7 +236,7 @@ class TrayController:
                 root = tk.Tk()
                 root.withdraw()
                 msg = (
-                    f"🟢 منظومة فحص الاستلال الأكاديمي تعمل بنجاح\n\n"
+                    f"منظومة راصد لفحص التشابه النصي والاقتباس العلمي تعمل بنجاح\n\n"
                     f"الرابط المحلي: http://127.0.0.1:{self.controller.port}\n"
                     f"خادم الإنتاج: Waitress WSGI (3.0.2)\n"
                     f"عدد عمال الفحص: {self.controller.num_workers} عمال نشطين\n"

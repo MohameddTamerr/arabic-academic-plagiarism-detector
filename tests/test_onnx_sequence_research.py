@@ -100,3 +100,27 @@ def test_onnx_adapter_tampered_manifest_fails_closed(onnx_model_assets):
             onnx_manifest_sha256="0" * 64,  # Invalid hash
         )
         adapter.load()
+
+
+def test_real_onnx_accounts_for_every_paragraph_and_discloses_truncation(onnx_model_assets, monkeypatch):
+    import socket
+    def blocked(*args, **kwargs):
+        raise AssertionError('Research inference attempted external network access')
+    monkeypatch.setattr(socket.socket, 'connect', blocked)
+    adapter = SequenceResearchAdapter(
+        onnx_model_assets['model_dir'], file_hashes=onnx_model_assets['file_hashes'],
+        label_mapping={0: 'HUMAN', 1: 'AI_GENERATED'}, mapping_evidence='publisher card; unvalidated research',
+        onnx_artifact=onnx_model_assets['onnx_artifact'], onnx_mode='int8',
+        onnx_manifest_sha256=onnx_model_assets['manifest_hash'], batch_size=2)
+    text = 'تتناول هذه الدراسة مراجعة الأدلة وتوثيق المصادر العلمية وحماية الحقوق. '
+    paragraphs = [{'paragraph_id': index, 'text': text} for index in range(7)]
+    paragraphs.extend([{'paragraph_id': 7, 'text': ''}, {'paragraph_id': 8, 'text': text * 150}])
+    try:
+        output = adapter.analyze(paragraphs)
+        assert [row['paragraph_id'] for row in output] == list(range(9))
+        assert all(row['status'] == 'experimental_score' and not row['truncated'] for row in output[:7])
+        assert output[7]['reason'] == 'empty_text' and output[7]['scores'] is None
+        assert output[8]['status'] == 'experimental_score' and output[8]['truncated'] is True
+        assert all(row['decision_status'] == 'INSUFFICIENT_EVIDENCE' and not row['calibrated'] for row in output)
+    finally:
+        adapter.close()

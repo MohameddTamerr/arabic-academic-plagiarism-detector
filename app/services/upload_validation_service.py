@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, Union, BinaryIO, Set
 
 import config
+from plagiarism_detector.scan_timing import timed
 from app.errors.error_codes import ErrorCode
 from app.errors.exceptions import ValidationError
 from app.services import integrity_service, storage_service
@@ -94,6 +95,7 @@ def sanitize_upload_filename(filename: str) -> tuple[str, str]:
     return safe_display_name, ext
 
 
+@timed('upload_validation', announce=True)
 def validate_and_stage_upload(
     file_stream: Union[BinaryIO, bytes, io.BytesIO],
     original_filename: str,
@@ -589,6 +591,7 @@ def _inspect_txt(path: Path) -> str:
     return 'txt'
 
 
+@timed('upload_commit')
 def finalize_validated_upload(
     validation_result: Dict[str, Any],
     target_dir: Optional[Any] = None

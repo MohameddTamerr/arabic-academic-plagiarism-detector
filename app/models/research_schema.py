@@ -29,6 +29,8 @@ class Research(Base):
     title = Column(String(500), nullable=False, index=True)
     author = Column(String(255), default='', index=True)
     specialization = Column(String(255), default='')     # التخصص
+    department = Column(String(255), nullable=True)
+    publication_year = Column(Integer, nullable=True)
     degree_type = Column(String(100), default='')        # الدرجة / النوع (ماجستير, دكتوراه...)
     created_by = Column(String(255), default='')
     created_at = Column(DateTime, default=datetime.utcnow)

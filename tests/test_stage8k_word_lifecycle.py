@@ -43,8 +43,7 @@ def test_failed_conversion_removes_only_current_temporary(monkeypatch,tmp_path):
     def fail(source,destination):
         destination.write_bytes(b'partial')
         raise service.DocumentPreviewError('conversion failed')
-    monkeypatch.setattr(service,'_convert_with_word',fail)
-    monkeypatch.setattr(service,'_convert_with_libreoffice',fail)
+    monkeypatch.setattr(service,'_convert_isolated',fail)
     with pytest.raises(service.DocumentPreviewError):service.ensure_pdf_preview(source)
     assert list(cache.iterdir())==[unrelated]
     assert source.read_bytes()==b'original'

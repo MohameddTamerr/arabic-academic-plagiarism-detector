@@ -13,11 +13,13 @@ from typing import Optional
 import numpy as np
 
 import config
+from plagiarism_detector.scan_timing import timed
 
 logger = logging.getLogger(__name__)
 
 _EMBEDDER = None
 _IS_AVAILABLE = False
+_EMBEDDING_CACHE: dict[str, np.ndarray] = {}
 
 
 def _required_model_files() -> list:
@@ -124,8 +126,9 @@ def get_embedder():
         return None
 
 
-def compute_embeddings(texts: list[str], role: str = 'query') -> Optional[np.ndarray]:
-    """Compute normalized E5 embeddings with the required query/passage prefix."""
+def compute_embeddings(texts: list[str], role: str = 'query', batch_size: int = 32) -> Optional[np.ndarray]:
+    """Compute normalized E5 embeddings with the required query/passage prefix and in-scan caching."""
+    global _EMBEDDING_CACHE
     embedder = get_embedder()
     if embedder is None or not texts:
         return None
@@ -137,52 +140,131 @@ def compute_embeddings(texts: list[str], role: str = 'query') -> Optional[np.nda
             if role == 'query'
             else config.SEMANTIC_PASSAGE_PREFIX
         )
-        prepared_texts = [
-            text if str(text).startswith(prefix) else f'{prefix}{text}'
-            for text in texts
-        ]
-        # FastEmbed returns an iterator of normalized NumPy vectors.
-        embeddings = list(embedder.embed(prepared_texts, batch_size=16))
-        return np.array(embeddings)
+
+        results: list[Optional[np.ndarray]] = [None] * len(texts)
+        missing_indices: list[int] = []
+        missing_prepared: list[str] = []
+
+        for idx, text in enumerate(texts):
+            clean_t = str(text or '').strip()
+            cache_key = f"{role}:{clean_t}"
+            cached_vec = _EMBEDDING_CACHE.get(cache_key)
+            if cached_vec is not None:
+                results[idx] = cached_vec
+            else:
+                missing_indices.append(idx)
+                prepared = clean_t if clean_t.startswith(prefix) else f'{prefix}{clean_t}'
+                missing_prepared.append(prepared)
+
+        if missing_prepared:
+            # FastEmbed returns an iterator of normalized NumPy vectors.
+            computed_iter = embedder.embed(missing_prepared, batch_size=batch_size)
+            for m_pos, vec in enumerate(computed_iter):
+                orig_idx = missing_indices[m_pos]
+                vec_arr = np.asarray(vec, dtype=np.float32)
+                norm = np.linalg.norm(vec_arr)
+                if norm > 0:
+                    vec_arr /= norm
+                results[orig_idx] = vec_arr
+                clean_t = str(texts[orig_idx] or '').strip()
+                _EMBEDDING_CACHE[f"{role}:{clean_t}"] = vec_arr
+
+        return np.array(results, dtype=np.float32)
     except Exception as e:
         logger.warning(f"فشل حساب التضمين الدلالي: {e}")
         return None
 
 
+def fast_batch_vector_search(
+    query_embeddings: np.ndarray,
+    corpus_embeddings: np.ndarray,
+    top_k: int = 50,
+    candidate_indices: Optional[list[int]] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    High-Performance Batched Cosine Vector Search:
+    - Calculates dot product matrix S = Q @ C.T in a single BLAS GEMM call.
+    - Extracts top-k candidates for ALL queries simultaneously using np.argpartition.
+    - Preserves exact cosine similarity scores.
+    """
+    Q = np.asarray(query_embeddings, dtype=np.float32)
+    if Q.ndim == 1:
+        Q = Q.reshape(1, -1)
+
+    num_queries = Q.shape[0]
+    if num_queries == 0 or corpus_embeddings is None:
+        return np.zeros((num_queries, 0), dtype=np.intp), np.zeros((num_queries, 0), dtype=np.float32)
+
+    if candidate_indices is not None:
+        cand_idx_arr = np.asarray(candidate_indices, dtype=np.intp)
+        C = np.asarray(corpus_embeddings)[cand_idx_arr]
+    else:
+        cand_idx_arr = None
+        C = np.asarray(corpus_embeddings, dtype=np.float32)
+
+    num_corpus = C.shape[0]
+    if num_corpus == 0:
+        return np.zeros((num_queries, 0), dtype=np.intp), np.zeros((num_queries, 0), dtype=np.float32)
+
+    effective_k = min(top_k, num_corpus)
+
+    # Unit normalization check (fast dot-product for pre-normalized vectors)
+    q_norms = np.linalg.norm(Q, axis=1, keepdims=True)
+    c_norms = np.linalg.norm(C, axis=1, keepdims=True)
+    q_is_norm = np.all(np.abs(q_norms - 1.0) < 1e-3)
+    c_is_norm = np.all(np.abs(c_norms - 1.0) < 1e-3)
+
+    if q_is_norm and c_is_norm:
+        S = Q @ C.T
+    else:
+        q_clean = Q / np.maximum(q_norms, 1e-10)
+        c_clean = C / np.maximum(c_norms, 1e-10)
+        S = q_clean @ c_clean.T
+
+    if effective_k < num_corpus:
+        partition_idx = np.argpartition(-S, effective_k - 1, axis=1)[:, :effective_k]
+        top_scores = np.take_along_axis(S, partition_idx, axis=1)
+        sorted_order = np.argsort(-top_scores, axis=1)
+        local_top_indices = np.take_along_axis(partition_idx, sorted_order, axis=1)
+        top_scores = np.take_along_axis(top_scores, sorted_order, axis=1)
+    else:
+        sorted_order = np.argsort(-S, axis=1)
+        local_top_indices = sorted_order
+        top_scores = np.take_along_axis(S, sorted_order, axis=1)
+
+    if cand_idx_arr is not None:
+        global_top_indices = cand_idx_arr[local_top_indices]
+    else:
+        global_top_indices = local_top_indices
+
+    return global_top_indices, top_scores
+
+
+@timed('semantic_candidate_ranking', count='candidates')
 def rank_semantic_candidates(
     query_embedding: Optional[np.ndarray],
     corpus_embeddings: Optional[np.ndarray],
     candidate_indices: Optional[list[int]] = None,
     top_k: int = 50,
 ) -> list[tuple[int, float]]:
-    """Rank semantic candidates without applying a plagiarism threshold.
-
-    This is retrieval evidence only.  It intentionally returns cosine scores
-    separately from the Stage C acceptance threshold and never creates spans.
-    Supplying no candidate indices ranks the complete local corpus, allowing a
-    semantic paraphrase to be recovered even when BM25 has no lexical candidate.
-    """
+    """Rank semantic candidates with high-performance vector search."""
     if query_embedding is None or corpus_embeddings is None or top_k <= 0:
         return []
     try:
-        corpus = np.asarray(corpus_embeddings)
-        if corpus.ndim != 2 or not len(corpus):
+        top_idx, top_sc = fast_batch_vector_search(
+            query_embeddings=query_embedding,
+            corpus_embeddings=corpus_embeddings,
+            top_k=top_k,
+            candidate_indices=candidate_indices,
+        )
+        if len(top_idx) == 0:
             return []
-        indices = np.arange(len(corpus), dtype=np.intp) if candidate_indices is None else np.asarray(candidate_indices, dtype=np.intp)
-        if not len(indices):
-            return []
-        q_vec = np.asarray(query_embedding)
-        vectors = corpus[indices]
-        norms = np.linalg.norm(vectors, axis=1) * np.linalg.norm(q_vec)
-        norms[norms == 0] = 1e-10
-        scores = (vectors @ q_vec) / norms
-        # Stable tie-break by corpus position makes repeat reports reproducible.
-        order = sorted(range(len(indices)), key=lambda local: (-float(scores[local]), int(indices[local])))
-        return [(int(indices[local]), float(scores[local])) for local in order[:top_k]]
+        return [(int(idx), float(score)) for idx, score in zip(top_idx[0], top_sc[0])]
     except Exception as exc:
         logger.debug("تعذر ترتيب المرشحين الدلاليين: %s", exc)
         return []
 
+@timed('semantic_search_batch', count='segments')
 def batch_match_semantic_similarity(
     query_embeddings: np.ndarray,
     candidate_indices: list[int],
@@ -254,6 +336,7 @@ def batch_match_semantic_similarity(
         return [None] * query_count
 
 
+@timed('semantic_search')
 def match_semantic_similarity(
     query_text: str,
     candidate_indices: list[int],

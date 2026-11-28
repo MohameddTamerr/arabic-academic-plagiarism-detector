@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Arabic Academic Plagiarism Detector - Create Diagnostic Package
+title RAASID | راصد - Create Diagnostic Package
 
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"

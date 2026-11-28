@@ -26,6 +26,7 @@ from app.models.schema import (
     ReferenceMetadataHistory, CorpusChangeset, IndexStateRecord
 )
 from app.models.snapshot_schema import ReferenceCorpusVersion
+from app.repositories import base_repo
 from app.repositories.base_repo import get_session
 from app.services import reference_service, audit_service, integrity_service
 from plagiarism_detector.preprocessing.normalizer import normalize_light, normalize_aggressive
@@ -452,6 +453,10 @@ def add_reference_document(
             }
         raise exc
 
+    # The final-acceptance caller must wait for its outer transaction to commit.
+    if transaction_session is None:
+        sync_reference_index(doc_id)
+
     # توثيق في سجل التدقيق
     if transaction_session is None:
         audit_service.record_event(
@@ -483,6 +488,27 @@ def add_reference_document(
         'current_status': STATUS_ACTIVE,
         'status_label_ar': STATUS_LABELS_AR[STATUS_ACTIVE]
     }
+
+
+def sync_reference_index(doc_id: int) -> None:
+    """Index the newly committed reference without recomputing existing vectors."""
+    try:
+        from app.services import embedding_store_service
+        with base_repo.engine.begin() as conn:
+            segments = conn.execute(
+                text("SELECT id, document_id, raw_text, normalized_text FROM document_segments WHERE document_id = :did"),
+                {'did': doc_id},
+            ).mappings().all()
+            conn.execute(text(
+                "INSERT INTO document_segments_fts (segment_id, document_id, page_number, segment_number, raw_text, normalized_text) "
+                "SELECT s.id, s.document_id, s.page_number, s.segment_number, s.raw_text, coalesce(s.normalized_text, s.raw_text) "
+                "FROM document_segments s WHERE s.document_id = :did AND NOT EXISTS "
+                "(SELECT 1 FROM document_segments_fts f WHERE f.segment_id = s.id)"
+            ), {'did': doc_id})
+        embedding_store_service.get_or_compute_embeddings_for_segments([dict(row) for row in segments])
+        embedding_store_service.invalidate_active_corpus_cache()
+    except Exception as exc:
+        logger.warning("FTS5 & embedding sync notice for document %d: %s", doc_id, exc)
 
 
 def retire_reference_document(

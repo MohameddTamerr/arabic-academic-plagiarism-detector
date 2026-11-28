@@ -70,7 +70,7 @@ def test_shutdown_drains_active_scan_and_request(monkeypatch, tmp_path):
         response_entered.set()
         assert response_release.wait(20)
         return 'accepted'
-    monkeypatch.setattr(app_controller, 'create_app', lambda: app)
+    monkeypatch.setattr(app_controller, 'create_app', lambda *, database_initialized: app)
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0)); port = listener.getsockname()[1]
     controller = app_controller.AppController(host='127.0.0.1', port=port, num_workers=0)

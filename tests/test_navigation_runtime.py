@@ -42,7 +42,7 @@ const ctx = { currentUser:{role:'system_admin'}, sessionStorage:{setItem(){}},
 for(const name of ['loadReportList','loadInitialReviewsQueue','loadPreliminaryPapers','loadRejectedPapers',
  'loadDatabasePapers','loadDashboardStats','loadUsersList','loadUserStats','loadThesesList','loadAuditLogs',
  'loadSystemHealth','startSystemHealthTimer','stopSystemHealthTimer','loadBackupsList',
- 'loadSystemSettings','loadSystemDiagnostics']) ctx[name]=()=>{};
+ 'loadSystemSettings','loadSystemDiagnostics','refreshScanCapabilities']) ctx[name]=()=>{};
 vm.createContext(ctx); vm.runInContext(input.roles+input.controller,ctx);
 for (const name of names.slice(0,7)) {
  ctx.switchView(name);

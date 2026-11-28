@@ -16,6 +16,7 @@ class ScanStatus(str, Enum):
     PROCESSING = "processing"     # جاري المعالجة والتحليل
     COMPLETED = "completed"       # مكتمل الفحص التقني بنجاح
     FAILED = "failed"             # تعذر الفحص (خطأ استخراج أو معالجة)
+    CANCELLED = "cancelled"       # ملغى بطلب المستخدم
     INTERRUPTED = "interrupted"   # انقطع الفحص (إعادة تشغيل الخادم أثناء العمل)
 
 
@@ -32,8 +33,10 @@ class ReviewStatus(str, Enum):
 SCAN_STATUS_LABELS_AR = {
     ScanStatus.QUEUED.value: "في الانتظار",
     ScanStatus.PROCESSING.value: "جاري المعالجة",
+    "running": "جاري المعالجة",
     ScanStatus.COMPLETED.value: "مكتمل الفحص",
     ScanStatus.FAILED.value: "تعذر الفحص",
+    ScanStatus.CANCELLED.value: "ملغى",
     ScanStatus.INTERRUPTED.value: "منقطع",
 }
 
@@ -51,11 +54,13 @@ VALID_SCAN_TRANSITIONS: dict[str, Set[str]] = {
     ScanStatus.QUEUED.value: {
         ScanStatus.PROCESSING.value,
         ScanStatus.FAILED.value,
+        ScanStatus.CANCELLED.value,
         ScanStatus.INTERRUPTED.value
     },
     ScanStatus.PROCESSING.value: {
         ScanStatus.COMPLETED.value,
         ScanStatus.FAILED.value,
+        ScanStatus.CANCELLED.value,
         ScanStatus.INTERRUPTED.value
     },
     ScanStatus.COMPLETED.value: {
@@ -63,6 +68,10 @@ VALID_SCAN_TRANSITIONS: dict[str, Set[str]] = {
         ScanStatus.PROCESSING.value  # إعادة الفحص (Rescan)
     },
     ScanStatus.FAILED.value: {
+        ScanStatus.QUEUED.value,
+        ScanStatus.PROCESSING.value  # إعادة المحاولة (Retry)
+    },
+    ScanStatus.CANCELLED.value: {
         ScanStatus.QUEUED.value,
         ScanStatus.PROCESSING.value  # إعادة المحاولة (Retry)
     },
@@ -98,11 +107,15 @@ VALID_SCAN_STATUSES = {s.value for s in ScanStatus}
 def validate_scan_transition(current_status: Optional[str], target_status: str) -> bool:
     """التحقق من صحة وقانونية الانتقال التقني للفحص."""
     target = str(target_status).strip().lower() if target_status else ''
+    if target == 'running':
+        target = ScanStatus.PROCESSING.value
     if target not in VALID_SCAN_STATUSES:
         return False
     if not current_status:
-        return True  # إنشاء أولي لحالة قانونية
+        return target != ScanStatus.CANCELLED.value
     current = str(current_status).strip().lower()
+    if current == 'running':
+        current = ScanStatus.PROCESSING.value
     if current not in VALID_SCAN_STATUSES:
         return False
     if current == target:

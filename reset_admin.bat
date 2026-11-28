@@ -2,7 +2,8 @@
 chcp 65001 >nul
 echo.
 echo =========================================================
-echo      Police Academy - Arabic Plagiarism Detector
+echo                  RAASID ^| راصد
+echo    المنظومة الإلكترونية لفحص التشابه النصي والاقتباس العلمي
 echo            Admin Account Recovery Tool
 echo =========================================================
 echo.

@@ -49,7 +49,7 @@ def test_control_center_starts_hidden(shared_tk_root):
     gui = ControlCenterGUI(mock_controller, start_hidden=True, root=shared_tk_root)
     state = gui.root.state()
     assert state == "withdrawn", f"Expected state 'withdrawn' but got '{state}'"
-    assert "System Administration Console" in gui.root.title()
+    assert "RAASID | راصد" in gui.root.title()
 
 
 def test_control_center_show_and_hide_transitions(shared_tk_root):

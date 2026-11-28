@@ -15,7 +15,6 @@ from typing import Optional
 from app.repositories import document_repo
 from plagiarism_detector.extraction.page_extractor import extract_document_pages
 from plagiarism_detector.preprocessing.segmenter import segment_pages
-from plagiarism_detector.reporting.report_builder import invalidate_pipeline_index, build_pipeline_index
 from plagiarism_detector.core.categorizer import categorize_text
 
 logger = logging.getLogger(__name__)

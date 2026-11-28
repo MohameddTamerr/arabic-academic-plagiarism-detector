@@ -16,6 +16,7 @@ from app.services.system_health_service import get_system_health
 from app.services import backup_service, audit_service
 from app.security.permissions import Permission
 from app.security.authorization import require_permission, get_authenticated_user
+from app.versioning import APPLICATION_VERSION, get_release_version
 import config
 
 system_bp = Blueprint('system_bp', __name__)
@@ -28,7 +29,8 @@ def system_ping():
         'status': 'ok',
         'ready': True,
         'app': 'Arabic Academic Plagiarism Detector',
-        'version': '2.7.0',
+        'version': APPLICATION_VERSION,
+        'release_version': get_release_version(),
         'mode': 'portable' if getattr(config, 'PORTABLE_MODE', False) else 'standard'
     }), 200
 

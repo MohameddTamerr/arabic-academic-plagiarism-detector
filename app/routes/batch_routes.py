@@ -54,6 +54,28 @@ def _safe_store(file, orig_name: str, max_bytes: int = config.MAX_UPLOAD_BYTES) 
     return final_res['stored_filename'], final_res['file_path'], final_res['file_hash'], final_res['file_size_bytes']
 
 
+def _store_upload_group(files, byte_limit: int):
+    """Validate the whole upload before creating any research records."""
+    stored = []
+    total = 0
+    try:
+        for file in files:
+            item = _safe_store(file, file.filename)
+            stored.append(item)
+            total += item[3]
+            if total > byte_limit:
+                raise ValidationError(
+                    f"حجم الملفات يتجاوز الحد المسموح ({byte_limit // (1024 * 1024)} ميجابايت).",
+                    code=ErrorCode.BATCH_LIMIT_EXCEEDED,
+                    status_code=413,
+                )
+        return stored
+    except Exception:
+        for _, file_path, _, _ in stored:
+            upload_validation_service.cleanup_staging_file(file_path)
+        raise
+
+
 # ─── POST /api/batch/independent ─────────────────────────────────────────────
 
 @batch_bp.route('/api/batch/independent', methods=['POST'])
@@ -71,7 +93,10 @@ def start_independent_batch():
     files = request.files.getlist('files[]')
     titles = request.form.getlist('titles[]')
     authors = request.form.getlist('authors[]')
-    created_by = get_authenticated_user()['username']
+    departments = request.form.getlist('departments[]') or [''] * len(files)
+    years = request.form.getlist('publication_years[]') or [''] * len(files)
+    current_user_obj = get_authenticated_user()
+    created_by = current_user_obj['username']
     label = request.form.get('label', '').strip()
     ocr_mode = normalize_ocr_mode(request.form.get('ocr_mode'))
 
@@ -85,31 +110,36 @@ def start_independent_batch():
             status_code=400
         )
 
-    if len(titles) < len(files) or len(authors) < len(files):
-        return jsonify({'error': 'عدد العناوين وأسماء الباحثين يجب أن يتطابق مع عدد الملفات'}), 400
+    if any(len(values) != len(files) for values in (titles, authors, departments, years)):
+        return jsonify(error='يجب إرسال بيانات مستقلة لكل ملف'), 400
 
-    # إنشاء الدفعة
+    metadata = []
+    for idx, (title, author, department, year) in enumerate(zip(titles, authors, departments, years), 1):
+        title, author, department, year = title.strip(), author.strip(), department.strip(), year.strip()
+        if not title or not author:
+            return jsonify(error=f'أدخل عنوان البحث واسم الباحث للملف رقم {idx}'), 400
+        if len(department) > 255:
+            return jsonify(error=f'اسم القسم طويل جداً في الملف رقم {idx}'), 400
+        if year and (len(year) != 4 or not year.isdecimal() or int(year) < 1000):
+            return jsonify(error=f'أدخل سنة من أربعة أرقام للملف رقم {idx}'), 400
+        metadata.append((title, author, department or None, int(year) if year else None))
+
+    from app.routes.scan_routes import ai_activation_error, is_ai_research_authorized
+    raw_ai_req = request.form.get('enable_ai_research', '0') in ('1', 'true', 'True')
+    enable_ai_research = is_ai_research_authorized(current_user_obj, raw_ai_req)
+    if raw_ai_req and not enable_ai_research:
+        return ai_activation_error()
+
+    stored_files = _store_upload_group(files, config.MAX_BATCH_TOTAL_BYTES)
     batch_id = batch_repo.create_batch(created_by=created_by, label=label or f'دفعة {len(files)} أبحاث')
 
     batch_items = []
     duplicates = []
     seen_batch_hashes = set()
-    total_batch_bytes = 0
-
-    for idx, (file, title, author) in enumerate(zip(files, titles, authors)):
+    for idx, (file, details, stored) in enumerate(zip(files, metadata, stored_files)):
         orig_name = file.filename
-        title = title.strip() or os.path.splitext(orig_name)[0]
-        author = author.strip() or 'غير محدد'
-
-        stored_name, file_path, file_hash, file_size = _safe_store(file, orig_name)
-        total_batch_bytes += file_size
-
-        if total_batch_bytes > config.MAX_BATCH_TOTAL_BYTES:
-            raise ValidationError(
-                f"الحجم الإجمالي لملفات الدفعة يتجاوز الحد الأقصى المسموح ({config.MAX_BATCH_TOTAL_BYTES // (1024 * 1024)} ميجابايت).",
-                code=ErrorCode.BATCH_LIMIT_EXCEEDED,
-                status_code=413
-            )
+        title, author, department, publication_year = details
+        stored_name, file_path, file_hash, file_size = stored
 
         is_internal_duplicate = file_hash in seen_batch_hashes
         is_db_duplicate = batch_repo.file_hash_exists(file_hash)
@@ -124,6 +154,8 @@ def start_independent_batch():
         research_id = batch_repo.create_research(
             title=title,
             author=author,
+            department=department,
+            publication_year=publication_year,
             created_by=created_by,
             batch_id=batch_id
         )
@@ -149,8 +181,15 @@ def start_independent_batch():
             'is_duplicate': is_internal_duplicate or is_db_duplicate
         })
 
+
     # تشغيل فحص الدفعة في الخلفية
-    start_batch_scan(batch_id, batch_items, requested_by=created_by, ocr_mode=ocr_mode)
+    start_batch_scan(
+        batch_id,
+        batch_items,
+        requested_by=created_by,
+        ocr_mode=ocr_mode,
+        enable_ai_research=enable_ai_research,
+    )
 
     # توثيق حدث إنشاء الدفعة في سجل التدقيق
     from app.services import audit_service
@@ -203,7 +242,8 @@ def start_thesis_upload():
     author = request.form.get('author', '').strip()
     specialization = request.form.get('specialization', '').strip()
     degree_type = request.form.get('degree_type', '').strip()
-    created_by = get_authenticated_user()['username']
+    current_user_obj = get_authenticated_user()
+    created_by = current_user_obj['username']
     ocr_mode = normalize_ocr_mode(request.form.get('ocr_mode'))
 
     if not files or not files[0].filename:
@@ -215,9 +255,12 @@ def start_thesis_upload():
             status_code=400
         )
     if not title:
-        return jsonify({'error': 'عنوان الرسالة مطلوب'}), 400
+        if files and files[0].filename:
+            title = os.path.splitext(files[0].filename)[0]
+        else:
+            return jsonify({'error': 'عنوان الرسالة مطلوب'}), 400
     if not author:
-        return jsonify({'error': 'اسم الباحث مطلوب'}), 400
+        author = current_user_obj.get('full_name') or current_user_obj.get('username') or 'الباحث'
 
     # تحليل الترتيب
     orders = []
@@ -231,6 +274,13 @@ def start_thesis_upload():
 
     # الترتيب النهائي: sort files by order
     file_order_pairs = sorted(zip(orders, files), key=lambda x: x[0])
+    from app.routes.scan_routes import ai_activation_error, is_ai_research_authorized
+    raw_ai_req = request.form.get('enable_ai_research', '0') in ('1', 'true', 'True')
+    enable_ai_research = is_ai_research_authorized(current_user_obj, raw_ai_req)
+    if raw_ai_req and not enable_ai_research:
+        return ai_activation_error()
+
+    stored_files = _store_upload_group((file for _, file in file_order_pairs), config.MAX_THESIS_TOTAL_BYTES)
 
     # إنشاء Research
     research_id = batch_repo.create_research(
@@ -244,21 +294,11 @@ def start_thesis_upload():
     file_entries = []
     duplicates = []
     seen_thesis_hashes = set()
-    total_thesis_bytes = 0
-
-    for file_order_val, file in file_order_pairs:
+    for (file_order_val, file), stored in zip(file_order_pairs, stored_files):
         orig_name = file.filename
         ext = os.path.splitext(orig_name)[1].lower().lstrip('.')
 
-        stored_name, file_path, file_hash, file_size = _safe_store(file, orig_name)
-        total_thesis_bytes += file_size
-
-        if total_thesis_bytes > config.MAX_THESIS_TOTAL_BYTES:
-            raise ValidationError(
-                f"الحجم الإجمالي لملفات الرسالة يتجاوز الحد الأقصى المسموح ({config.MAX_THESIS_TOTAL_BYTES // (1024 * 1024)} ميجابايت).",
-                code=ErrorCode.BATCH_LIMIT_EXCEEDED,
-                status_code=413
-            )
+        stored_name, file_path, file_hash, file_size = stored
 
         is_duplicate_chapter = file_hash in seen_thesis_hashes
         if is_duplicate_chapter or batch_repo.file_hash_exists(file_hash):
@@ -285,6 +325,10 @@ def start_thesis_upload():
                 'file_order': file_order_val
             })
 
+
+    if not file_entries:
+        return jsonify({'error': 'لم يتم العثور على أي ملفات صالحة للفحص بعد استبعاد التكرار.'}), 400
+
     # تشغيل فحص الرسالة في الخلفية
     task_id = start_thesis_scan(
         research_id=research_id,
@@ -293,6 +337,7 @@ def start_thesis_upload():
         author=author,
         requested_by=created_by,
         ocr_mode=ocr_mode,
+        enable_ai_research=enable_ai_research,
     )
 
     # توثيق رفع الرسالة في سجل التدقيق
@@ -335,6 +380,7 @@ def start_thesis_upload():
         'reference_number': ref_num,
         'task_id': task_id,
         'file_count': len(file_entries),
+        'file_names': [entry['original_filename'] for entry in file_entries],
         'status': 'running'
     }
     if duplicates:
@@ -384,7 +430,8 @@ def get_batch_item_report(batch_id, research_id):
     if not can_view_report(actor, report) or not can_view_scan_owner(actor, batch_repo.get_batch_owner(batch_id)):
         return jsonify(error='غير مصرح بالوصول إلى هذا التقرير', code=ErrorCode.AUTH_FORBIDDEN), 403
     report['ai_analysis'] = public_ai_analysis(report.get('ai_analysis'))
-    return jsonify(report)
+    from app.routes.scan_routes import restrict_experimental_result
+    return jsonify(restrict_experimental_result(report, actor))
 
 
 # ─── POST /api/batch/<batch_id>/item/<research_id>/retry ─────────────────────
@@ -419,6 +466,13 @@ def retry_batch_item(batch_id, research_id):
         return jsonify({'error': 'لم يتم العثور على ملفات الرسالة'}), 404
 
     files = research['files']
+    from app.services.job_queue_service import get_job
+    from app.routes.scan_routes import ai_activation_error, is_ai_research_authorized
+    previous_job = get_job(target_item['scan_job_id']) if target_item.get('scan_job_id') else None
+    options = (previous_job or {}).get('payload') or {}
+    requested_ai = options.get('enable_ai_research') is True
+    if requested_ai and not is_ai_research_authorized(actor, True):
+        return ai_activation_error()
 
     # إعادة تعيين الحالة
     batch_repo.update_batch_item(
@@ -437,7 +491,8 @@ def retry_batch_item(batch_id, research_id):
         'author': research['author'],
         'file_name': files[0]['original_filename'] if files else '',
         'raw_text': ''
-    }], requested_by=actor['username'])
+    }], requested_by=actor['username'], ocr_mode=normalize_ocr_mode(options.get('ocr_mode')),
+        enable_ai_research=requested_ai)
 
     from app.services import audit_service
     audit_service.record_event(

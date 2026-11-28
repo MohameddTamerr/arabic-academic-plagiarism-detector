@@ -152,8 +152,9 @@ class SequenceResearchAdapter:
                 if file_sha256(self.onnx_artifact) != meta['sha256']:
                     raise ValueError('ONNX artifact identity mismatch')
 
+                import os
                 sess_opts = ort.SessionOptions()
-                sess_opts.intra_op_num_threads = 2
+                sess_opts.intra_op_num_threads = int(os.environ.get('ORT_INTRA_OP_NUM_THREADS', '2'))
                 sess_opts.inter_op_num_threads = 1
                 sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                 self.onnx_session = ort.InferenceSession(str(self.onnx_artifact), sess_opts, providers=['CPUExecutionProvider'])
@@ -219,22 +220,58 @@ class SequenceResearchAdapter:
         if not paragraphs:
             return []
         try:
-            output = []
-            for start in range(0, len(paragraphs), self.batch_size):
-                batch = paragraphs[start:start + self.batch_size]
-                eligible = [p for p in batch if len(p['text']) <= MAX_PARAGRAPH_CHARACTERS and p['text'].strip()]
-                scores = []
-                if eligible:
-                    self._load()
-                    texts = [p['text'] for p in eligible]
+            output = [None] * len(paragraphs)
+            model_hash = self._onnx_sha256 or self._scripted_sha256 or self.file_hashes.get('model.safetensors', '').lower()
+
+            eligible_items = []
+            for idx, p in enumerate(paragraphs):
+                item = paragraph_evidence(p)
+                wc = len(p['text'].split())
+                item.update({'word_count': wc, 'research_only': True, 'calibrated': False,
+                             'model_sha256': model_hash,
+                             'classification': None, 'model_validation_status': 'not_validated',
+                             'decision_status': 'INSUFFICIENT_EVIDENCE'})
+                if len(p['text']) > MAX_PARAGRAPH_CHARACTERS:
+                    item.update(status='not_analyzed', reason='input_too_long', scores=None, truncated=False)
+                    output[idx] = item
+                elif not p['text'].strip():
+                    item.update(status='not_analyzed', reason='empty_text', scores=None, truncated=False)
+                    output[idx] = item
+                else:
+                    eligible_items.append((idx, p, item))
+
+            if eligible_items:
+                self._load()
+                # Length-aware sorting groups sequences of similar token length together,
+                # minimizing dynamic padding overhead and FLOP waste.
+                eligible_items.sort(key=lambda x: len(x[1]['text']))
+
+            model_hash = self._onnx_sha256 or self._scripted_sha256 or self.file_hashes.get('model.safetensors', '').lower()
+            for item in output:
+                if item is not None:
+                    item['model_sha256'] = model_hash
+
+            if eligible_items:
+                for start in range(0, len(eligible_items), self.batch_size):
+                    chunk = eligible_items[start:start + self.batch_size]
+                    texts = [x[1]['text'] for x in chunk]
+
                     if self.onnx_session is not None:
                         import numpy as np
                         if getattr(self, '_tokenizer_kind', '') == 'tokenizers':
+                            self.tokenizer.no_truncation()
+                            self.tokenizer.no_padding()
+                            encodings_raw = self.tokenizer.encode_batch(texts)
+                            lengths = [len(e.ids) for e in encodings_raw]
+                            max_batch_tokens = max(lengths) if lengths else 1
+                            pad_length = max(1, min(self.max_length, max_batch_tokens))
+
+                            self.tokenizer.enable_padding(length=pad_length, pad_id=0, pad_token='[PAD]')
+                            self.tokenizer.enable_truncation(max_length=self.max_length)
                             encodings = self.tokenizer.encode_batch(texts)
                             input_ids = np.array([e.ids for e in encodings], dtype=np.int64)
                             attention_mask = np.array([e.attention_mask for e in encodings], dtype=np.int64)
                             token_type_ids = np.array([e.type_ids for e in encodings], dtype=np.int64)
-                            lengths = [int(np.sum(e.attention_mask)) for e in encodings]
                         else:
                             lengths = self.tokenizer(texts, truncation=False, verbose=False, return_length=True)['length']
                             encoded = self.tokenizer(texts, padding=True, truncation=True, max_length=self.max_length, return_tensors='np')
@@ -260,29 +297,19 @@ class SequenceResearchAdapter:
                             else:
                                 logits = self.model(**encoded).logits
                             probabilities = torch.softmax(logits, dim=-1).tolist()
-                    if len(probabilities) != len(eligible) or any(len(p) != 2 for p in probabilities):
+
+                    if len(probabilities) != len(chunk) or any(len(p) != 2 for p in probabilities):
                         raise ValueError('invalid output dimensions')
-                    for p, length in zip(probabilities, lengths):
-                        if any(not 0 <= score <= 1 for score in p):
+
+                    for (idx, p, item), probs, length in zip(chunk, probabilities, lengths):
+                        if any(not 0 <= score <= 1 for score in probs):
                             raise ValueError('invalid score')
-                        scores.append((p, length))
-                iterator = iter(scores)
-                for p in batch:
-                    item = paragraph_evidence(p)
-                    model_hash = self._onnx_sha256 or self._scripted_sha256 or self.file_hashes.get('model.safetensors', '').lower()
-                    item.update({'word_count': len(p['text'].split()), 'research_only': True, 'calibrated': False,
-                        'model_sha256': model_hash,
-                        'classification': None, 'model_validation_status': 'not_validated',
-                        'decision_status': 'INSUFFICIENT_EVIDENCE'})
-                    if len(p['text']) > MAX_PARAGRAPH_CHARACTERS:
-                        item.update(status='not_analyzed', reason='input_too_long', scores=None, truncated=False)
-                    elif p['text'].strip():
-                        probs, length = next(iterator)
-                        item.update(status='experimental_score', scores={self.label_mapping[i]: float(probs[i]) for i in range(2)},
+                        item.update(status='experimental_score',
+                                    model_sha256=model_hash,
+                                    scores={self.label_mapping[i]: float(probs[i]) for i in range(2)},
                                     truncated=length > self.max_length)
-                    else:
-                        item.update(status='not_analyzed', reason='empty_text', scores=None, truncated=False)
-                    output.append(item)
+                        output[idx] = item
+
             return output
         except SequenceResearchError:
             raise

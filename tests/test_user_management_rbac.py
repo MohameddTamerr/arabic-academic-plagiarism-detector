@@ -22,6 +22,22 @@ def client(app_instance):
     return app_instance.test_client()
 
 
+@pytest.mark.parametrize(('method', 'path'), [
+    ('GET', '/api/admin/users/999999'),
+    ('PUT', '/api/users/999999'),
+    ('POST', '/api/users/999999/reset-password'),
+    ('POST', '/api/admin/users/999999/recovery/require_reenroll'),
+])
+def test_missing_user_returns_not_found(client, monkeypatch, method, path):
+    admin = {'id': 1, 'username': 'missing_user_test_admin', 'role': Role.SYSTEM_ADMIN}
+    monkeypatch.setattr('app.security.authorization.get_authenticated_user', lambda: admin)
+    monkeypatch.setattr('app.routes.user_routes.get_authenticated_user', lambda: admin)
+    payload = {'new_password': 'Test-Password#2026'} if method != 'GET' else None
+    response = client.open(path, method=method, json=payload)
+    assert response.status_code == 404
+    assert response.json['code'] == 'USER_NOT_FOUND'
+
+
 def test_rbac_matrix_definitions():
     """Verify role permissions hierarchy and separation."""
     # Employee has operational upload and scan, but NO review permissions

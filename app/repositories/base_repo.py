@@ -10,7 +10,7 @@ import os
 import logging
 from pathlib import Path
 from contextlib import contextmanager
-from sqlalchemy import create_engine, text, inspect, event
+from sqlalchemy import create_engine, text, inspect, event, func
 from sqlalchemy.orm import sessionmaker, Session
 import shutil
 from datetime import datetime
@@ -214,7 +214,10 @@ def _migrate_workflow_statuses():
         # 3. هجرة البيانات
         with get_session() as session:
             # هجرة التقارير
-            reps = session.query(LegacyReport).all()
+            reps = session.query(LegacyReport).filter(
+                (func.coalesce(LegacyReport.scan_status, '') == '') |
+                (func.coalesce(LegacyReport.review_status, '') == '')
+            ).all()
             for r in reps:
                 if not r.scan_status or not r.review_status:
                     s_stat, r_stat = map_legacy_status(r.status)
@@ -222,7 +225,10 @@ def _migrate_workflow_statuses():
                     r.review_status = r_stat
 
             # هجرة الأبحاث
-            researches = session.query(Research).all()
+            researches = session.query(Research).filter(
+                (func.coalesce(Research.scan_status, '') == '') |
+                (func.coalesce(Research.review_status, '') == '')
+            ).all()
             for res in researches:
                 if not res.scan_status or not res.review_status:
                     if res.report_id:

@@ -137,6 +137,7 @@ def accept_report(report, actor):
                                                        'references': references}, ensure_ascii=False)))
     for reference in references:
         if reference.get('success'):
+            corpus_governance_service.sync_reference_index(reference['id'])
             audit_service.record_event(action='reference.added', category='reference', user=actor,
                                        object_type='reference_document', object_id=str(reference['id']),
                                        research_id=report.get('research_id'), report_id=report['id'],

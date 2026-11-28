@@ -8,7 +8,7 @@
 
 from datetime import datetime
 from sqlalchemy import (
-    Column, Integer, String, Text, Float, DateTime, ForeignKey, Index
+    Column, Integer, String, Text, Float, DateTime, ForeignKey, Index, LargeBinary, BigInteger
 )
 from sqlalchemy.orm import declarative_base, relationship
 
@@ -49,8 +49,19 @@ class Document(Base):
     last_integrity_check = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
+    # حالة الفهرسة والمكتبة المرجعية الدائمة
+    indexing_status = Column(String(50), default='ready', index=True) # ready, pending, extracting, indexing, failed, retrying
+    indexing_error = Column(Text, nullable=True)
+    import_batch_id = Column(String(64), nullable=True, index=True)
+    imported_at = Column(DateTime, default=datetime.utcnow)
+    indexed_at = Column(DateTime, nullable=True)
+    passage_count = Column(Integer, default=0)
+    embedding_count = Column(Integer, default=0)
+    department_id = Column(String(100), nullable=True, index=True)
+
     pages = relationship("DocumentPage", back_populates="document", cascade="all, delete-orphan")
     segments = relationship("DocumentSegment", back_populates="document", cascade="all, delete-orphan")
+    passage_embeddings = relationship("PassageEmbedding", back_populates="document", cascade="all, delete-orphan")
 
 
 
@@ -84,6 +95,7 @@ class DocumentSegment(Base):
     word_count = Column(Integer, default=0)
 
     document = relationship("Document", back_populates="segments")
+    embedding_record = relationship("PassageEmbedding", back_populates="segment", uselist=False, cascade="all, delete-orphan")
 
     __table_args__ = (
         Index('idx_doc_seg_lookup', 'document_id', 'segment_number'),
@@ -422,3 +434,92 @@ class JobRecord(Base):
         Index('idx_job_batch', 'batch_id'),
     )
 
+
+
+class ScanStreamRecord(Base):
+    """One coalesced progress row (0), one compact row per validated segment.
+
+    No text, embeddings, corpus copies, subscribers, or in-memory event history.
+    Rows share the job retention lifecycle; composite keys make replay idempotent.
+    """
+    __tablename__ = 'scan_stream_records'
+    job_id = Column(String(64), ForeignKey('job_records.id', ondelete='CASCADE'), primary_key=True)
+    paragraph_id = Column(Integer, primary_key=True)
+    data_json = Column(Text, nullable=False)
+
+
+class PassageEmbedding(Base):
+    """جدول التضمينات الدلالية الدائمة للمقاطع المرجعية (Persistent Passage Embeddings)."""
+    __tablename__ = 'passage_embeddings'
+
+    segment_id = Column(Integer, ForeignKey('document_segments.id', ondelete='CASCADE'), primary_key=True)
+    document_id = Column(Integer, ForeignKey('documents.id', ondelete='CASCADE'), nullable=False, index=True)
+    embedding = Column(LargeBinary, nullable=False)
+    dim = Column(Integer, default=384, nullable=False)
+    dtype = Column(String(20), default='float16', nullable=False)
+    model_identifier = Column(String(150), nullable=False)
+    model_version = Column(String(100), nullable=False)
+    preprocessing_version = Column(String(100), default='arabic-normalizer-1.0', nullable=False)
+    embedding_hash = Column(String(64), nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    document = relationship("Document", back_populates="passage_embeddings")
+    segment = relationship("DocumentSegment", back_populates="embedding_record")
+
+    __table_args__ = (
+        Index('idx_pe_doc_id', 'document_id'),
+        Index('idx_pe_hash', 'embedding_hash'),
+        Index('idx_pe_model_ver', 'model_identifier', 'model_version'),
+    )
+
+
+class BulkImportBatch(Base):
+    """جدول دفعات الاستيراد الجماعي للمكتبة المرجعية للأبحاث."""
+    __tablename__ = 'bulk_import_batches'
+
+    id = Column(String(64), primary_key=True)  # bib-xxxxxx
+    title = Column(String(255), nullable=False)
+    created_by = Column(String(255), default='')
+    status = Column(String(50), default='pending', index=True)  # pending, running, completed, failed, cancelled
+    total_files = Column(Integer, default=0)
+    imported_count = Column(Integer, default=0)
+    duplicate_count = Column(Integer, default=0)
+    skipped_count = Column(Integer, default=0)
+    failed_count = Column(Integer, default=0)
+    current_file = Column(String(500), default='')
+    current_stage = Column(String(100), default='')
+    progress_pct = Column(Float, default=0.0)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    completed_at = Column(DateTime, nullable=True)
+
+    items = relationship("BulkImportItem", back_populates="batch", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        Index('idx_bib_status', 'status'),
+        Index('idx_bib_created', 'created_at'),
+    )
+
+
+class BulkImportItem(Base):
+    """جدول عناصر الدفعة الاستيرادية للمكتبة المرجعية للأبحاث."""
+    __tablename__ = 'bulk_import_items'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    batch_id = Column(String(64), ForeignKey('bulk_import_batches.id', ondelete='CASCADE'), nullable=False, index=True)
+    original_filename = Column(String(500), nullable=False)
+    stored_filename = Column(String(500), default='')
+    file_path = Column(Text, default='')
+    file_hash = Column(String(64), default='', index=True)
+    file_size_bytes = Column(BigInteger, default=0)
+    status = Column(String(50), default='pending', index=True)  # pending, extracting, indexing, ready, duplicate, failed
+    document_id = Column(Integer, ForeignKey('documents.id', ondelete='SET NULL'), nullable=True)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    batch = relationship("BulkImportBatch", back_populates="items")
+
+    __table_args__ = (
+        Index('idx_bii_batch_status', 'batch_id', 'status'),
+        Index('idx_bii_hash', 'file_hash'),
+    )

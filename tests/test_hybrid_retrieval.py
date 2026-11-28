@@ -28,3 +28,42 @@ def test_semantic_evidence_is_review_only_and_has_no_lexical_coordinates():
     assert evidence[0]['review_required'] is True
     assert evidence[0]['lexical_span_available'] is False
     assert 'suspicious_start' not in evidence[0]
+
+
+def test_scan_reuses_disk_vector_snapshot(monkeypatch):
+    from app.services import embedding_store_service
+    from plagiarism_detector.detection.candidate_retriever import CandidateRetriever
+    from plagiarism_detector.detection.disk_retrieval_engine import DiskRetrievalEngine
+    from plagiarism_detector.reporting import report_builder
+
+    disk = DiskRetrievalEngine()
+    loads = []
+    vectors = np.array([[1., 0.]], dtype=np.float32)
+
+    def load():
+        loads.append(True)
+        return vectors, [{'doc_id': 1, 'seg_id': 20}], {20: 0}
+
+    index = {
+        'retriever': CandidateRetriever(), 'disk_engine': disk, 'segment_id_to_position': {},
+        'corpus_shingles': [], 'corpus_light_texts': [], 'corpus_aggr_texts': [],
+        'corpus_metadata': [], 'vectorizer': None, 'tfidf_matrix': None,
+        'corpus_embeddings': None,
+    }
+    monkeypatch.setattr(embedding_store_service, 'get_active_corpus_embeddings', load)
+    monkeypatch.setattr(report_builder, 'get_pipeline_index', lambda **_: index)
+    monkeypatch.setattr(report_builder, '_get_review_history_index', lambda *_: {'embeddings': vectors})
+    monkeypatch.setattr(report_builder, 'match_review_history_segment', lambda *args: None)
+    monkeypatch.setattr(report_builder, 'compute_embeddings',
+                        lambda texts, **_: np.repeat(vectors, len(texts), axis=0))
+    monkeypatch.setattr(disk, 'search_lexical_candidates', lambda **_: [])
+    text = ('وهذه دراسة مستقلة حول إدارة المياه المعالجة في المجتمعات الريفية. '
+            'وتوضح النتائج أهمية إجراء القياسات الدورية لمعدلات هطول الأمطار.')
+    settings = {'enable_semantic_model': True}
+
+    first = report_builder.analyze_academic_document(text, settings_override=settings)
+    assert len(first['segments']) == 2
+    assert len(loads) == 1
+    second = report_builder.analyze_academic_document(text, settings_override=settings)
+    assert first == second
+    assert len(loads) == 2

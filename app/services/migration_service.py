@@ -454,6 +454,191 @@ def _migration_009_phase19_user_mgmt_and_theses():
         conn.commit()
 
 
+
+
+def _migration_010_phase20_permanent_bulk_corpus():
+    """
+    المرحلة 20: منظومة المكتبة المرجعية الدائمة والاستيراد الدفعي،
+    وفهارس FTS5 القرصية، وتخزين التضمينات الدلالية التراكمية بدون إعادة حساب.
+    """
+    with base_repo.engine.connect() as conn:
+        # 1. أعمدة جديدة لجدول documents لحالة الفهرسة والمكتبة المرجعية
+        existing_doc_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(documents);")).fetchall()}
+        doc_cols_to_add = [
+            ('indexing_status', "VARCHAR(50) DEFAULT 'ready'"),
+            ('indexing_error', "TEXT"),
+            ('import_batch_id', "VARCHAR(64)"),
+            ('imported_at', "DATETIME"),
+            ('indexed_at', "DATETIME"),
+            ('passage_count', "INTEGER DEFAULT 0"),
+            ('embedding_count', "INTEGER DEFAULT 0"),
+            ('department_id', "VARCHAR(100)")
+        ]
+        for col_name, col_def in doc_cols_to_add:
+            if col_name not in existing_doc_cols:
+                conn.execute(text(f"ALTER TABLE documents ADD COLUMN {col_name} {col_def};"))
+
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_doc_indexing_status ON documents (indexing_status);"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_doc_import_batch ON documents (import_batch_id);"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_doc_department ON documents (department_id);"))
+
+        # تحديث المراجع الموجودة لتكون بحالة جاهزة وحساب عدد مقاطعها
+        conn.execute(text("""
+            UPDATE documents SET
+                indexing_status = 'ready',
+                passage_count = (SELECT COUNT(*) FROM document_segments WHERE document_id = documents.id),
+                embedding_count = (SELECT COUNT(*) FROM document_segments WHERE document_id = documents.id),
+                indexed_at = CURRENT_TIMESTAMP
+            WHERE indexing_status IS NULL OR indexing_status = '';
+        """))
+
+        # 2. جدول التضمينات الدلالية الدائمة للمقاطع (passage_embeddings)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS passage_embeddings (
+                segment_id INTEGER PRIMARY KEY,
+                document_id INTEGER NOT NULL,
+                embedding BLOB NOT NULL,
+                dim INTEGER NOT NULL DEFAULT 384,
+                dtype VARCHAR(20) NOT NULL DEFAULT 'float16',
+                model_identifier VARCHAR(150) NOT NULL,
+                model_version VARCHAR(100) NOT NULL,
+                preprocessing_version VARCHAR(100) NOT NULL DEFAULT 'arabic-normalizer-1.0',
+                embedding_hash VARCHAR(64) NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (segment_id) REFERENCES document_segments (id) ON DELETE CASCADE,
+                FOREIGN KEY (document_id) REFERENCES documents (id) ON DELETE CASCADE
+            );
+        """))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_pe_doc_id ON passage_embeddings (document_id);"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_pe_hash ON passage_embeddings (embedding_hash);"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_pe_model_ver ON passage_embeddings (model_identifier, model_version);"))
+
+        # 3. جدول دفعات الاستيراد الجماعي للمكتبة المرجعية (bulk_import_batches)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS bulk_import_batches (
+                id VARCHAR(64) PRIMARY KEY,
+                title VARCHAR(255) NOT NULL,
+                created_by VARCHAR(255) DEFAULT '',
+                status VARCHAR(50) DEFAULT 'pending',
+                total_files INTEGER DEFAULT 0,
+                imported_count INTEGER DEFAULT 0,
+                duplicate_count INTEGER DEFAULT 0,
+                skipped_count INTEGER DEFAULT 0,
+                failed_count INTEGER DEFAULT 0,
+                current_file VARCHAR(500) DEFAULT '',
+                current_stage VARCHAR(100) DEFAULT '',
+                progress_pct FLOAT DEFAULT 0.0,
+                error_message TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                completed_at DATETIME
+            );
+        """))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_bib_status ON bulk_import_batches (status);"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_bib_created ON bulk_import_batches (created_at);"))
+
+        # 4. جدول عناصر الدفعات الاستيرادية (bulk_import_items)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS bulk_import_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id VARCHAR(64) NOT NULL,
+                original_filename VARCHAR(500) NOT NULL,
+                stored_filename VARCHAR(500) DEFAULT '',
+                file_path TEXT DEFAULT '',
+                file_hash VARCHAR(64) DEFAULT '',
+                file_size_bytes BIGINT DEFAULT 0,
+                status VARCHAR(50) DEFAULT 'pending',
+                document_id INTEGER,
+                error_message TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (batch_id) REFERENCES bulk_import_batches (id) ON DELETE CASCADE,
+                FOREIGN KEY (document_id) REFERENCES documents (id) ON DELETE SET NULL
+            );
+        """))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_bii_batch_status ON bulk_import_items (batch_id, status);"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_bii_hash ON bulk_import_items (file_hash);"))
+
+        # 5. جدول الفهرس المعجمي المقلوب المدمج SQLite FTS5 (document_segments_fts)
+        conn.execute(text("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS document_segments_fts USING fts5(
+                segment_id UNINDEXED,
+                document_id UNINDEXED,
+                page_number UNINDEXED,
+                segment_number UNINDEXED,
+                raw_text,
+                normalized_text,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+        """))
+
+        # ملء جدول FTS5 بالمقاطع الموجودة حالياً إن لم تكن مضافة
+        try:
+            conn.execute(text("""
+                INSERT INTO document_segments_fts (segment_id, document_id, page_number, segment_number, raw_text, normalized_text)
+                SELECT s.id, s.document_id, s.page_number, s.segment_number, s.raw_text, s.normalized_text
+                FROM document_segments s
+                WHERE s.id NOT IN (SELECT segment_id FROM document_segments_fts);
+            """))
+        except Exception as e:
+            logger.warning("FTS5 initial population notice: %s", e)
+
+        # 6. الترحيل الذكي للتضمينات السابقة من كاش .npy إن وجدت
+        try:
+            import config
+            import numpy as np
+            import hashlib
+            from plagiarism_detector.preprocessing.normalizer import normalize_light
+
+            cache_files = list(config.SEMANTIC_CACHE_DIR.glob('*.npy'))
+            # ابحث عن مصفوفة تطابق عدد المقاطع الحالية
+            seg_rows = conn.execute(text("SELECT id, document_id, raw_text, normalized_text FROM document_segments ORDER BY document_id ASC, segment_number ASC;")).fetchall()
+            if seg_rows and cache_files:
+                target_len = len(seg_rows)
+                matched_file = None
+                for cf in sorted(cache_files, key=lambda f: f.stat().st_size, reverse=True):
+                    try:
+                        arr = np.load(cf, allow_pickle=False)
+                        if arr.ndim == 2 and arr.shape[0] == target_len and arr.shape[1] == 384:
+                            matched_file = arr
+                            break
+                    except Exception:
+                        continue
+
+                if matched_file is not None:
+                    existing_pe = conn.execute(text("SELECT COUNT(*) FROM passage_embeddings;")).fetchone()[0]
+                    if existing_pe < target_len:
+                        logger.info(f"جاري ترحيل {target_len} متجه تضمين سابق إلى جدول passage_embeddings بنمط float16...")
+                        f16_arr = matched_file.astype(np.float16)
+                        model_id = config.SEMANTIC_MODEL_IDENTIFIER
+                        model_ver = config.SEMANTIC_MODEL_VERSION
+                        for idx, srow in enumerate(seg_rows):
+                            sid, doc_id, raw_t, norm_t = srow
+                            vec_bytes = f16_arr[idx].tobytes()
+                            h_input = f"{model_id}:{model_ver}:{raw_t}".encode('utf-8')
+                            e_hash = hashlib.sha256(h_input).hexdigest()
+                            conn.execute(text("""
+                                INSERT OR REPLACE INTO passage_embeddings
+                                (segment_id, document_id, embedding, dim, dtype, model_identifier, model_version, preprocessing_version, embedding_hash, created_at)
+                                VALUES (:sid, :did, :emb, 384, 'float16', :mid, :mver, 'arabic-normalizer-1.0', :ehash, CURRENT_TIMESTAMP)
+                            """), {
+                                'sid': sid, 'did': doc_id, 'emb': vec_bytes,
+                                'mid': model_id, 'mver': model_ver, 'ehash': e_hash
+                            })
+                        logger.info("اكتمل ترحيل التضمينات السابقة بنجاح.")
+        except Exception as exc:
+            logger.warning("تعذر استيراد التضمينات السابقة تلقائياً (سيتم احتسابها تدريجياً): %s", exc)
+
+        conn.commit()
+
+
+def _migration_011_research_metadata():
+    with base_repo.engine.begin() as conn:
+        columns = {column['name'] for column in inspect(conn).get_columns('research')}
+        if 'department' not in columns:
+            conn.execute(text('ALTER TABLE research ADD COLUMN department VARCHAR(255)'))
+        if 'publication_year' not in columns:
+            conn.execute(text('ALTER TABLE research ADD COLUMN publication_year INTEGER'))
+
+
 MIGRATIONS_REGISTRY: List[Dict[str, Any]] = [
     {
         'version': '001_initial_schema',
@@ -499,6 +684,16 @@ MIGRATIONS_REGISTRY: List[Dict[str, Any]] = [
         'version': '009_phase19_user_mgmt_and_theses',
         'description': 'إدارة المستخدمين المؤسسية، هيكل الرسائل متعددة الأجزاء، والتقارير المجمعة',
         'func': _migration_009_phase19_user_mgmt_and_theses
+    },
+    {
+        'version': '010_phase20_permanent_bulk_corpus',
+        'description': 'المكتبة المرجعية الدائمة والاستيراد الدفعي وفهرس FTS5 والتضمينات التراكمية',
+        'func': _migration_010_phase20_permanent_bulk_corpus
+    },
+    {
+        'version': '011_research_metadata',
+        'description': 'حفظ القسم وسنة النشر أو التقديم لكل بحث مستقل',
+        'func': _migration_011_research_metadata
     }
 ]
 

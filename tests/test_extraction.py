@@ -495,3 +495,32 @@ def test_smart_ocr_disabled_preserves_legacy_behavior(tmp_path, monkeypatch):
     assert len(pages) == 1
     assert len(ocr_calls) == 1, "Disabling SMART_PDF_OCR_ENABLED must preserve legacy OCR trigger"
     assert pages[0]['is_ocr'] is True
+
+
+def test_ocr_timeout_preserves_native_text_and_can_be_retried(tmp_path, monkeypatch):
+    from plagiarism_detector.extraction import ocr_engine, page_extractor
+
+    pdf = tmp_path / 'hybrid.pdf'
+    _build_test_pdf_with_image(pdf, 'Figure 1: Chart.', large_image=True)
+    status = {'available': True, 'has_arabic': True, 'cmd_path': 'tesseract'}
+    monkeypatch.setattr(page_extractor, 'check_ocr_availability', lambda: status)
+    monkeypatch.setattr(ocr_engine, 'check_ocr_availability', lambda: status)
+    monkeypatch.setattr(config, 'PDF_EXTRACTION_CACHE_ENABLED', True)
+    monkeypatch.setattr(config, 'PDF_EXTRACTION_CACHE_DIR', tmp_path / 'pdf-cache')
+    monkeypatch.setattr(config, 'OCR_PAGE_TIMEOUT_SECONDS', 3)
+
+    def time_out(*args, timeout, **kwargs):
+        assert timeout == 3
+        raise RuntimeError('Tesseract process timeout')
+
+    monkeypatch.setattr('pytesseract.image_to_string', time_out)
+    page, = page_extractor.extract_document_pages(str(pdf))
+    assert page['ocr_error'] == 'ocr_inference_timeout'
+    assert page['ocr_failed'] and not page['is_unreadable']
+    assert 'Figure 1' in page['text']
+    assert not list((tmp_path / 'pdf-cache').glob('*.json'))
+
+    monkeypatch.setattr('pytesseract.image_to_string', lambda *args, **kwargs: 'النص العربي من الرسم')
+    page, = page_extractor.extract_document_pages(str(pdf))
+    assert not page['ocr_failed']
+    assert page['is_ocr']

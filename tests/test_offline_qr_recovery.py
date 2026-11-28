@@ -43,6 +43,18 @@ def client(app_instance):
     return app_instance.test_client()
 
 
+def test_regenerate_recovery_rejects_wrong_password(client):
+    username = f'recovery_regen_{uuid.uuid4().hex[:8]}'
+    password = 'ValidPass#2026Secure'
+    success, _ = user_repo.add_user(username, password, 'Recovery test', 'reviewer', enforce_policy=False)
+    assert success
+    assert client.post('/api/auth/login', json={'username': username, 'password': password}).status_code == 200
+
+    response = client.post('/api/recovery/regenerate', json={'current_password': 'Wrong password', 'new_pin': '846213'})
+    assert response.status_code == 400
+    assert response.json['error_code'] == ErrorCode.AUTH_INVALID_CREDENTIALS
+
+
 def test_recovery_credential_entropy_and_argon2_verifiers(app_instance):
     """التحقق من إنتروبيا السر (256 بت على الأقل) واستخدام Argon2id لتخزين المدققات فقط."""
     uname = f'test_rec_entropy_{uuid.uuid4().hex[:6]}'

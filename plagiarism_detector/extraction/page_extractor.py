@@ -18,11 +18,14 @@ import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from typing import Callable, Optional
 
 import config
+from plagiarism_detector import scan_timing
 from .ocr_engine import (
     OCR_MODE_ACCURATE,
+    OcrPageError,
     check_ocr_availability,
     normalize_ocr_mode,
     ocr_page_pixmap,
@@ -278,11 +281,13 @@ def unreverse_arabic_text(text: str) -> str:
     return '\n'.join(out_lines)
 
 
+@scan_timing.timed('document_extraction', announce=True, count='pages')
 def extract_document_pages(
     file_path: str,
     enable_ocr: bool = True,
     progress_callback: Optional[Callable[[int, int, int], None]] = None,
     ocr_mode: str = OCR_MODE_ACCURATE,
+    on_ocr_start: Optional[Callable[[], None]] = None,
 ) -> list[dict]:
     """
     استخراج محتوى المستند صفحة-بصفحة.
@@ -302,6 +307,7 @@ def extract_document_pages(
             enable_ocr=enable_ocr,
             progress_callback=progress_callback,
             ocr_mode=ocr_mode,
+            on_ocr_start=on_ocr_start,
         )
     elif ext in ('.docx', '.doc'):
         # DOCX has no stable page model of its own. When a local office engine
@@ -444,11 +450,14 @@ def _extract_pdf_pages_cached(
     enable_ocr: bool = True,
     progress_callback: Optional[Callable[[int, int, int], None]] = None,
     ocr_mode: str = OCR_MODE_ACCURATE,
+    on_ocr_start: Optional[Callable[[], None]] = None,
 ) -> list[dict]:
     started = time.perf_counter()
     mode = normalize_ocr_mode(ocr_mode)
     cache_path = _pdf_extraction_cache_path(path, enable_ocr, mode)
-    cached_pages = _read_pdf_extraction_cache(cache_path)
+    with scan_timing.stage('pdf_extraction_cache') as timing:
+        cached_pages = _read_pdf_extraction_cache(cache_path)
+        timing['hit'] = cached_pages is not None
     if cached_pages is not None:
         total = len(cached_pages)
         if progress_callback:
@@ -465,10 +474,12 @@ def _extract_pdf_pages_cached(
         enable_ocr=enable_ocr,
         progress_callback=progress_callback,
         ocr_mode=mode,
+        on_ocr_start=on_ocr_start,
     )
-    _write_pdf_extraction_cache(cache_path, pages)
+    if not any(page.get('ocr_error') for page in pages):
+        _write_pdf_extraction_cache(cache_path, pages)
     logger.info(
-        "اكتمل استخراج PDF وحفظ الكاش: %s صفحة خلال %.2f ثانية.",
+        "اكتمل استخراج PDF: %s صفحة خلال %.2f ثانية.",
         len(pages),
         time.perf_counter() - started,
     )
@@ -577,10 +588,19 @@ def _ocr_pdf_pixmap(
     languages: str,
     merge_with_original: bool = False,
     ocr_mode: str = OCR_MODE_ACCURATE,
+    *,
+    page_number: int | None = None,
 ) -> tuple[str, bool]:
     """OCR worker for one already-rendered page, returning safe fallback text."""
     try:
-        ocr_text = ocr_page_pixmap(pixmap, languages=languages, ocr_mode=ocr_mode)
+        token = scan_timing.page.set(page_number) if scan_timing.ENABLED else None
+        try:
+            ocr_text = ocr_page_pixmap(
+                pixmap, languages=languages, ocr_mode=ocr_mode, report_failure=True,
+            )
+        finally:
+            if token is not None:
+                scan_timing.page.reset(token)
         minimum_words = 2 if merge_with_original else (
             4 if original_word_count < 20 else max(8, int(original_word_count * 0.25))
         )
@@ -588,6 +608,8 @@ def _ocr_pdf_pixmap(
             if merge_with_original:
                 return merge_native_and_image_ocr_text(original_text, ocr_text)
             return _clean_pdf_page_result(ocr_text, True), True
+    except OcrPageError:
+        raise
     except Exception as exc:
         logger.debug("فشل OCR لإحدى صفحات PDF: %s", exc)
     return _clean_pdf_page_result(original_text, False), False
@@ -598,6 +620,7 @@ def _extract_pages_from_pdf(
     enable_ocr: bool = True,
     progress_callback: Optional[Callable[[int, int, int], None]] = None,
     ocr_mode: str = OCR_MODE_ACCURATE,
+    on_ocr_start: Optional[Callable[[], None]] = None,
 ) -> list[dict]:
     """استخراج PDF بصفحات OCR متوازية ومحدودة الذاكرة مع حفظ الترتيب."""
     mode = normalize_ocr_mode(ocr_mode)
@@ -609,7 +632,9 @@ def _extract_pages_from_pdf(
     # المحاولة الأولى: PyMuPDF (fitz)
     try:
         import fitz
-        with fitz.open(path) as doc:
+        with scan_timing.stage('pdf_open', announce=True):
+            pdf = fitz.open(path)
+        with pdf as doc:
             total_pages = len(doc)
             pages: list[Optional[dict]] = [None] * total_pages
             completed = 0
@@ -634,12 +659,17 @@ def _extract_pages_from_pdf(
             def collect(done_futures) -> None:
                 nonlocal completed
                 for future in done_futures:
-                    page_idx, page_num, hybrid_ocr = pending.pop(future)
+                    page_idx, page_num, hybrid_ocr, native_text = pending.pop(future)
+                    ocr_failed = False
+                    ocr_error = None
                     try:
                         page_text, is_ocr = future.result()
                     except Exception as exc:
-                        logger.warning("فشل عامل OCR للصفحة %s: %s", page_num, exc)
-                        page_text, is_ocr = '', False
+                        ocr_error = str(exc) if isinstance(exc, OcrPageError) else 'ocr_worker_error'
+                        logger.warning("فشل عامل OCR للصفحة %s: %s", page_num, ocr_error)
+                        page_text, is_ocr = _clean_pdf_page_result(native_text, False), False
+                        ocr_failed = True
+                    is_unreadable = not (page_text or '').strip()
                     pages[page_idx] = {
                         'page_number': page_num,
                         'text': page_text,
@@ -648,6 +678,11 @@ def _extract_pages_from_pdf(
                             f'pymupdf+tesseract-{mode}' if is_ocr and hybrid_ocr
                             else (f'tesseract-{mode}' if is_ocr else 'pymupdf')
                         ),
+                        'ocr_attempted': True,
+                        'ocr_failed': ocr_failed or (is_unreadable and not hybrid_ocr),
+                        'ocr_error': ocr_error,
+                        'is_unreadable': is_unreadable,
+                        'unreadable_reason': 'ocr_error' if ocr_error else ('ocr_extracted_no_text' if is_unreadable else None),
                     }
                     completed += 1
                     _notify_pdf_progress(progress_callback, completed, total_pages, page_num)
@@ -659,10 +694,13 @@ def _extract_pages_from_pdf(
             with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix='pdf-ocr') as executor:
                 for idx, page in enumerate(doc):
                     page_num = idx + 1
-                    text = page.get_text('text') or ''
+                    with scan_timing.stage('pdf_page_extraction', page_number=page_num) as timing:
+                        text = page.get_text('text') or ''
+                        timing['characters'] = len(text)
                     words = text.split()
-                    needs_ocr, ocr_reason = pdf_text_needs_ocr(text)
-                    has_large_image = pdf_page_has_large_image(page)
+                    with scan_timing.stage('ocr_decision', page_number=page_num):
+                        needs_ocr, ocr_reason = pdf_text_needs_ocr(text)
+                        has_large_image = pdf_page_has_large_image(page)
                     from_alternate = False
 
                     # A second PDF parser can often recover a clean logical Arabic
@@ -679,7 +717,8 @@ def _extract_pages_from_pdf(
                         try:
                             if alternate_reader is None:
                                 raise RuntimeError('alternate PDF reader is unavailable')
-                            alternate_text = alternate_reader.pages[idx].extract_text() or ''
+                            with scan_timing.stage('pdf_alternate_extraction', page_number=page_num):
+                                alternate_text = alternate_reader.pages[idx].extract_text() or ''
                             if alternative_pdf_text_is_usable(text, alternate_text):
                                 text = alternate_text
                                 words = text.split()
@@ -717,31 +756,47 @@ def _extract_pages_from_pdf(
                     )
 
                     if can_ocr:
+                        if not ocr_pages_submitted and on_ocr_start:
+                            on_ocr_start()
                         ocr_pages_submitted += 1
                         logger.info(
                             "الصفحة %s تحتاج OCR (%s، %s كلمة) بدقة %s DPI...",
                             page_num, ocr_reason or 'embedded_image', len(words), dpi,
                         )
-                        pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, alpha=False)
+                        with scan_timing.stage('pdf_image_render', announce=True, page_number=page_num, dpi=dpi) as timing:
+                            pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, alpha=False)
+                            if scan_timing.ENABLED:
+                                timing.update(width=pix.width, height=pix.height)
                         # Always load both bundled models: text inside an image
                         # can use a different language from the searchable layer.
                         languages = 'ara+eng'
                         worker_args = (pix, text, len(words), languages, hybrid_ocr)
-                        if mode == OCR_MODE_ACCURATE:
-                            future = executor.submit(_ocr_pdf_pixmap, *worker_args)
+                        if mode != OCR_MODE_ACCURATE:
+                            worker_args += (mode,)
+                        if scan_timing.ENABLED:
+                            future = executor.submit(copy_context().run, _ocr_pdf_pixmap,
+                                                     *worker_args, page_number=page_num)
                         else:
-                            future = executor.submit(_ocr_pdf_pixmap, *worker_args, mode)
-                        pending[future] = (idx, page_num, hybrid_ocr)
+                            future = executor.submit(_ocr_pdf_pixmap, *worker_args)
+                        pending[future] = (idx, page_num, hybrid_ocr, text)
 
                         if len(pending) >= max_pending:
                             done, _ = wait(tuple(pending), return_when=FIRST_COMPLETED)
                             collect(done)
                     else:
+                        cleaned = _clean_pdf_page_result(text, from_alternate)
+                        is_blank = not (cleaned or '').strip()
+                        ocr_unavailable = should_ocr and not (enable_ocr and ocr_status.get('available') and ocr_status.get('has_arabic'))
                         pages[idx] = {
                             'page_number': page_num,
-                            'text': _clean_pdf_page_result(text, from_alternate),
+                            'text': cleaned,
                             'is_ocr': False,
                             'extraction_engine': 'pypdf' if from_alternate else 'pymupdf',
+                            'ocr_attempted': False,
+                            'ocr_needed': should_ocr,
+                            'ocr_unavailable': ocr_unavailable,
+                            'is_unreadable': is_blank,
+                            'unreadable_reason': ('ocr_unavailable' if (ocr_unavailable and is_blank) else ('blank_page' if is_blank else None)),
                         }
                         completed += 1
                         _notify_pdf_progress(progress_callback, completed, total_pages, page_num)
@@ -774,10 +829,15 @@ def _extract_pages_from_pdf(
                     t = unicodedata.normalize('NFKC', t)
                     t = unreverse_arabic_text(t)
                     t = clean_arabic_pdf_glyphs(t)
+                is_blank = not (t or '').strip()
                 pages.append({
                     'page_number': page_num,
                     'text': t.strip(),
-                    'is_ocr': False
+                    'is_ocr': False,
+                    'extraction_engine': 'pdfplumber',
+                    'ocr_attempted': False,
+                    'is_unreadable': is_blank,
+                    'unreadable_reason': 'blank_page' if is_blank else None,
                 })
                 _notify_pdf_progress(progress_callback, idx + 1, total_pages, page_num)
         return pages

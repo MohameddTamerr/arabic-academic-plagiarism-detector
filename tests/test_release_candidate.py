@@ -13,7 +13,6 @@ Validates:
 import sys
 import json
 import hashlib
-import re
 from pathlib import Path
 import pytest
 
@@ -37,7 +36,7 @@ def test_release_manifest_integrity_and_hashes():
     with open(_MANIFEST_FILE, "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
-    assert re.fullmatch(r"windows-final-acceptance-rc(?:[1-9][0-9]*)?", manifest["release_version"])
+    assert manifest["release_version"] == f"v{versioning.APPLICATION_VERSION}"
     assert "readiness_verdict" in manifest
     assert manifest["application_version"] == versioning.APPLICATION_VERSION
     assert manifest["engine_version"] == versioning.ENGINE_VERSION
@@ -61,7 +60,7 @@ def test_production_defaults_strictly_unmodified():
     assert config.DEFAULT_SETTINGS['shingle_size'] == 4
     assert config.DEFAULT_SETTINGS['jaccard_threshold'] == 0.33
     assert config.DEFAULT_SETTINGS['tfidf_threshold'] == 0.35
-    assert config.DEFAULT_SETTINGS['semantic_threshold'] == 0.80
+    assert config.DEFAULT_SETTINGS['semantic_threshold'] == 0.87
     assert config.DEFAULT_SETTINGS['max_candidate_retrieval'] == 50
     assert config.DEFAULT_SETTINGS['enable_semantic_model'] is True
     assert config.DEFAULT_SETTINGS['enable_ocr'] is True
@@ -69,7 +68,7 @@ def test_production_defaults_strictly_unmodified():
 
 def test_version_registry_consistency():
     """Verify version registry constants in app/versioning.py."""
-    assert versioning.APPLICATION_VERSION == "2.5.0"
+    assert versioning.APPLICATION_VERSION == "1.0.0"
     assert versioning.ENGINE_VERSION == "1.3.0"
     assert versioning.DATABASE_SCHEMA_VERSION == "1.0.0"
     assert versioning.REPORT_SCHEMA_VERSION == "1.0"
@@ -103,7 +102,9 @@ def test_air_gapped_offline_zero_network_invariants(monkeypatch):
     def blocked_socket(*args, **kwargs):
         raise RuntimeError("NETWORK_ACCESS_BLOCKED_AIR_GAPPED")
 
-    monkeypatch.setattr(socket, "socket", blocked_socket)
+    monkeypatch.setattr(socket, "create_connection", blocked_socket)
+    monkeypatch.setattr(socket.socket, "connect", blocked_socket)
+    monkeypatch.setattr(socket.socket, "connect_ex", blocked_socket)
 
     from plagiarism_detector.detection.semantic_matcher import check_semantic_model_availability
     avail = check_semantic_model_availability()

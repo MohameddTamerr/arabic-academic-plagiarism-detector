@@ -10,8 +10,11 @@
 import logging
 import hashlib
 import os
+import time
 from collections import defaultdict
+from functools import cache
 from typing import Optional
+from pathlib import Path
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 
@@ -26,11 +29,11 @@ from plagiarism_detector.preprocessing.cheating_detector import (
 from plagiarism_detector.preprocessing.segmenter import segment_pages, DocumentSegment
 from plagiarism_detector.citations.citation_detector import detect_citation
 from plagiarism_detector.citations.bibliography_detector import filter_bibliography_sections
+from plagiarism_detector.citations.academic_sections import DEFAULT_EXCLUSIONS, classify_pages
 from plagiarism_detector.citations.citation_intelligence import (
     extract_citations, link_citations, parse_bibliography_segments,
 )
 from plagiarism_detector.filters.common_phrases import (
-    classify_non_substantive_academic_text,
     filter_common_spans,
 )
 from plagiarism_detector.detection.candidate_retriever import CandidateRetriever
@@ -54,6 +57,7 @@ from plagiarism_detector.detection.semantic_matcher import (
     batch_match_semantic_similarity,
     check_semantic_model_availability,
     compute_embeddings,
+    fast_batch_vector_search,
     match_semantic_similarity,
     rank_semantic_candidates,
 )
@@ -64,6 +68,7 @@ from plagiarism_detector.ai_detection.analysis import unavailable_analysis
 from plagiarism_detector.ai_detection.analysis import public_ai_analysis
 from plagiarism_detector.reporting.page_allowance import compute_source_allowance
 from app import versioning
+from plagiarism_detector.scan_timing import stage, timed
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +78,7 @@ _CACHED_REVIEW_HISTORY_INDEX = None
 _CACHED_REVIEW_HISTORY_FINGERPRINT = ''
 
 
-def _get_review_history_index(settings: dict) -> dict:
+def _get_review_history_index(settings: dict, progress_callback=None) -> dict:
     """Build once per review-history state so scans do not re-embed old reports."""
     global _CACHED_REVIEW_HISTORY_INDEX, _CACHED_REVIEW_HISTORY_FINGERPRINT
     raw_segments = report_repo.get_review_history_segments(
@@ -87,12 +92,77 @@ def _get_review_history_index(settings: dict) -> dict:
         identity
         + f"|shingle={settings.get('shingle_size', 4)}"
         + f"|semantic={bool(settings.get('enable_semantic_model', False))}"
+        + f"|model={config.SEMANTIC_MODEL_IDENTIFIER}:{config.SEMANTIC_MODEL_VERSION}:{config.SEMANTIC_PASSAGE_PREFIX}"
     ).encode('utf-8')).hexdigest()
-    if _CACHED_REVIEW_HISTORY_INDEX is None or fingerprint != _CACHED_REVIEW_HISTORY_FINGERPRINT:
-        _CACHED_REVIEW_HISTORY_INDEX = build_review_history_index(raw_segments, settings)
-        _CACHED_REVIEW_HISTORY_FINGERPRINT = fingerprint
+    cache_hit = _CACHED_REVIEW_HISTORY_INDEX is not None and fingerprint == _CACHED_REVIEW_HISTORY_FINGERPRINT
+    with stage('review_history_index', announce=True, segments=len(raw_segments), hit=cache_hit):
+        if not cache_hit:
+            _CACHED_REVIEW_HISTORY_INDEX = build_review_history_index(raw_segments, settings, progress_callback)
+            _CACHED_REVIEW_HISTORY_FINGERPRINT = fingerprint
     return _CACHED_REVIEW_HISTORY_INDEX
 
+
+
+import pickle
+
+def _get_pipeline_cache_path(corpus_version: str, corpus_fingerprint: str, shingle_size: int) -> Path:
+    cache_dir = Path(config.STORAGE_ROOT) / 'cache'
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    safe_fp = (corpus_fingerprint or 'default')[:12]
+    safe_ver = (corpus_version or '1')
+    return cache_dir / f"pipeline_index_v{safe_ver}_{safe_fp}_s{shingle_size}.pkl"
+
+
+def _save_pipeline_index_to_disk(index_data: dict, corpus_version: str, corpus_fingerprint: str, shingle_size: int):
+    cache_path = _get_pipeline_cache_path(corpus_version, corpus_fingerprint, shingle_size)
+    tmp_path = cache_path.with_suffix('.tmp')
+    picklable_dict = {
+        'shingle_size': shingle_size,
+        'retriever': index_data['retriever'],
+        'segment_id_to_position': index_data.get('segment_id_to_position', {}),
+        'corpus_shingles': index_data['corpus_shingles'],
+        'corpus_light_texts': index_data['corpus_light_texts'],
+        'corpus_aggr_texts': index_data['corpus_aggr_texts'],
+        'corpus_metadata': index_data['corpus_metadata'],
+        'vectorizer': index_data['vectorizer'],
+        'tfidf_matrix': index_data['tfidf_matrix'],
+        'corpus_embeddings': index_data.get('corpus_embeddings'),
+        'total_segments': index_data['total_segments'],
+        'index_corpus_version': corpus_version,
+        'index_fingerprint': corpus_fingerprint,
+        'built_at': index_data['built_at']
+    }
+    with open(tmp_path, 'wb') as f:
+        pickle.dump(picklable_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp_path.replace(cache_path)
+    logger.info(f"تم حفظ كاش الفهرس المترجم على القرص: {cache_path.name}")
+
+
+@timed('reference_index_disk_load', announce=True)
+def _load_pipeline_index_from_disk(corpus_version: str, corpus_fingerprint: str, shingle_size: int) -> Optional[dict]:
+    cache_path = _get_pipeline_cache_path(corpus_version, corpus_fingerprint, shingle_size)
+    if not cache_path.exists():
+        return None
+    try:
+        t0 = time.perf_counter()
+        with open(cache_path, 'rb') as f:
+            data = pickle.load(f)
+        if data.get('index_corpus_version') != corpus_version or data.get('index_fingerprint') != corpus_fingerprint:
+            return None
+
+        data['persistent_retrieval'] = None
+        data['persistent_retrieval_status'] = data.get('persistent_retrieval_status') or {'enabled': False, 'reason': 'disabled'}
+        data['disk_engine'] = None
+        try:
+            from plagiarism_detector.detection.disk_retrieval_engine import get_disk_retrieval_engine
+            data['disk_engine'] = get_disk_retrieval_engine()
+        except Exception:
+            pass
+        logger.info(f"تم تحميل الفهرس المترجم من القرص في {time.perf_counter() - t0:.3f} ثانية ({data['total_segments']} مقطع).")
+        return data
+    except Exception as e:
+        logger.warning(f"تعذر قراءة كاش الفهرس من القرص، سيتم البناء: {e}")
+        return None
 
 def build_pipeline_index(job_id: Optional[str] = None) -> dict:
     """
@@ -213,38 +283,39 @@ def build_pipeline_index(job_id: Optional[str] = None) -> dict:
         corpus_embeddings = None
         try:
             from app.services.settings_service import get_current_settings
+            from app.services import embedding_store_service
             semantic_enabled = bool(get_current_settings().get('enable_semantic_model', False))
             if semantic_enabled and check_semantic_model_availability().get('available'):
                 if job_id:
-                    job_queue_service.update_job_progress(job_id, 85, "جاري بناء الفهرس الدلالي العربي والإنجليزي...")
-                semantic_identity = '|'.join((
-                    config.SEMANTIC_MODEL_IDENTIFIER,
-                    config.SEMANTIC_MODEL_VERSION,
-                    corpus_fingerprint or corpus_version,
-                    str(len(corpus_light_texts)),
-                ))
-                cache_key = hashlib.sha256(semantic_identity.encode('utf-8')).hexdigest()[:24]
-                cache_path = config.SEMANTIC_CACHE_DIR / f'{cache_key}.npy'
-                if cache_path.is_file():
-                    import numpy as np
-                    cached = np.load(cache_path, allow_pickle=False)
-                    if cached.ndim == 2 and cached.shape[0] == len(corpus_light_texts):
-                        corpus_embeddings = cached
-                if corpus_embeddings is None:
-                    corpus_embeddings = compute_embeddings(corpus_light_texts, role='passage')
-                    if corpus_embeddings is not None:
-                        temp_path = cache_path.with_suffix('.tmp.npy')
-                        import numpy as np
-                        np.save(temp_path, corpus_embeddings, allow_pickle=False)
-                        os.replace(temp_path, cache_path)
+                    job_queue_service.update_job_progress(job_id, 85, "جاري استرجاع وتحديث الفهرس الدلالي التراكمي...")
+                matrix, meta_list, seg_id_map = embedding_store_service.get_active_corpus_embeddings()
+                if matrix.shape[0] == len(raw_segments):
+                    corpus_embeddings = matrix
+                else:
+                    # Missing segments in database: compute only the missing ones and persist
+                    missing_segments = [
+                        {'id': s['seg_id'], 'document_id': s['doc_id'], 'raw_text': s['raw_text']}
+                        for s in raw_segments
+                    ]
+                    embedding_store_service.get_or_compute_embeddings_for_segments(missing_segments)
+                    matrix, meta_list, seg_id_map = embedding_store_service.get_active_corpus_embeddings(force_refresh=True)
+                    corpus_embeddings = matrix
         except Exception as e:
-            logger.warning(f"تعذر بناء الفهرس الدلالي؛ سيستمر الفحص المعجمي: {e}")
+            logger.warning(f"تعذر بناء الفهرس الدلالي التراكمي؛ سيستمر الفحص المعجمي: {e}")
+
+        disk_engine = None
+        try:
+            from plagiarism_detector.detection.disk_retrieval_engine import get_disk_retrieval_engine
+            disk_engine = get_disk_retrieval_engine()
+        except Exception as exc:
+            logger.debug("Disk engine load notice: %s", exc)
 
         index_data = {
             'shingle_size': shingle_size,
             'retriever': retriever,
             'persistent_retrieval': persistent_retrieval,
             'persistent_retrieval_status': persistent_retrieval_status,
+            'disk_engine': disk_engine,
             'segment_id_to_position': segment_id_to_position,
             'corpus_shingles': corpus_shingles,
             'corpus_light_texts': corpus_light_texts,
@@ -277,6 +348,10 @@ def build_pipeline_index(job_id: Optional[str] = None) -> dict:
             session.commit()
 
         _CACHED_INDEX = index_data
+        try:
+            _save_pipeline_index_to_disk(index_data, corpus_version, corpus_fingerprint, shingle_size)
+        except Exception as _ce:
+            logger.warning(f"تعذر حفظ كاش الفهرس على القرص: {_ce}")
         logger.info(f"تم بناء وتحديث الفهرس بنجاح: {len(raw_segments)} مقطع مرجعي (الإصدار: {corpus_version}).")
 
         if job_id:
@@ -339,15 +414,36 @@ def trigger_async_index_rebuild(target_corpus_version: Optional[str] = None, req
     return job_id or ''
 
 
+@timed('reference_index_initialization', announce=True)
 def get_pipeline_index(auto_rebuild_if_stale: bool = True, shingle_size: Optional[int] = None) -> dict:
-    """استرجاع الفهرس المخزن في الذاكرة مع التحقق من عدم تقادمه (Staleness Protection)."""
+    """استرجاع الفهرس المخزن في الذاكرة أو القرص مع التحقق من عدم تقادمه (Staleness Protection)."""
     global _CACHED_INDEX
     from app.models.schema import IndexStateRecord
     from app.repositories.base_repo import get_session
 
+    target_shingle = shingle_size or config.DEFAULT_SETTINGS['shingle_size']
     is_stale = False
+
     if _CACHED_INDEX is None:
-        is_stale = True
+        # Check if precomputed disk cache exists
+        try:
+            with get_session() as session:
+                idx_rec = session.query(IndexStateRecord).order_by(IndexStateRecord.id.desc()).first()
+                if idx_rec and idx_rec.state == 'current':
+                    loaded = _load_pipeline_index_from_disk(
+                        idx_rec.index_corpus_version or '',
+                        idx_rec.index_fingerprint or '',
+                        target_shingle
+                    )
+                    if loaded:
+                        _CACHED_INDEX = loaded
+                        is_stale = False
+                    else:
+                        is_stale = True
+                else:
+                    is_stale = True
+        except Exception:
+            is_stale = True
     else:
         try:
             with get_session() as session:
@@ -382,9 +478,24 @@ def get_pipeline_index(auto_rebuild_if_stale: bool = True, shingle_size: Optiona
 
 
 def invalidate_pipeline_index(mark_stale_in_db: bool = True):
-    """إلغاء الفهرس المؤقت وإعلانه كـ stale في قاعدة البيانات."""
+    """إلغاء الفهرس المؤقت وكاش القرص وإعلانه كـ stale في قاعدة البيانات."""
     global _CACHED_INDEX
     _CACHED_INDEX = None
+    try:
+        from app.services import embedding_store_service
+        embedding_store_service.invalidate_active_corpus_cache()
+    except Exception:
+        pass
+    try:
+        cache_dir = Path(config.STORAGE_ROOT) / 'cache'
+        if cache_dir.exists():
+            for p in cache_dir.glob('pipeline_index_*.pkl*'):
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
     if mark_stale_in_db:
         from datetime import datetime
         from app.models.schema import IndexStateRecord
@@ -400,45 +511,107 @@ def invalidate_pipeline_index(mark_stale_in_db: bool = True):
             pass
 
 
+@timed('report_pipeline', announce=True)
 def analyze_academic_document(
     raw_text: str,
     pages_data: Optional[list[dict]] = None,
     settings_override: Optional[dict] = None,
     exact_reference_match: Optional[dict] = None,
-    excluded_doc_ids: Optional[set[int]] = None
+    excluded_doc_ids: Optional[set[int]] = None,
+    event_callback=None,
 ) -> dict:
     """
     إجراء الفحص الأكاديمي الشامل للنص أو الصفحات المستخرجة.
     """
+    def emit(stage, completed=None, total=None, **extra):
+        if event_callback is not None:
+            event_callback(dict(type='progress', stage=stage, completed=completed,
+                                total=total, percentage=(round(100 * completed / total, 2)
+                                if total else None), **extra))
+
+    emit('arabic_normalization')
     settings = dict(config.DEFAULT_SETTINGS)
     if settings_override:
         settings.update(settings_override)
 
+    policy = {**DEFAULT_EXCLUSIONS, **(settings.get('academic_exclusions') or {})}
+    with stage('academic_section_classification', pages=len(pages_data or [])):
+        sections = classify_pages(pages_data, policy)
+    decision = settings.get('academic_section_decision')
+    if decision:
+        key = decision['file_index'], decision['page_number']
+        if not any((page.get('file_index'), page.get('page_number')) == key for page in pages_data or []):
+            raise ValueError('Reviewed page was not found in the original document')
+        section = dict(sections.get(key) or {
+            'section': decision['section'], 'page_number': key[1], 'file_index': key[0],
+        })
+        section.update(excluded=decision['excluded'], needs_confirmation=False,
+                       signals=[*section.get('signals', []), 'reviewer_decision'],
+                       reviewed_from_report=decision['report_id'])
+        sections[key] = section
+
     # 1. كشف التلاعب وتنقية النص
-    cheating_res = detect_cheating_manipulation(raw_text)
-    cleaned_text = clean_cheating_text(raw_text)
+    with stage('document_text_normalization', characters=len(raw_text)):
+        cheating_res = detect_cheating_manipulation(raw_text)
+        cleaned_text = clean_cheating_text(raw_text)
 
-    # 3. تقطيع النص لفقرات مع الحفاظ على الصفحات
+    # حصر وتتبع الصفحات غير المقروءة أو المتعثرة في OCR
+    unreadable_pages = []
+    ocr_failures = []
     if pages_data:
-        segments_list = segment_pages(pages_data, min_words=settings['min_sentence_words'])
-    else:
-        # إذا ورد نص خالص بدون صفحات
-        sents = split_sentences(cleaned_text, min_words=settings['min_sentence_words'])
-        segments_list = [
-            DocumentSegment(
-                segment_number=i + 1,
-                page_number=None,
-                raw_text=s,
-                normalized_light=normalize_light(s),
-                normalized_aggressive=normalize_aggressive(s),
-                word_count=len(s.split())
-            )
-            for i, s in enumerate(sents)
-        ]
+        for page in pages_data:
+            p_num = page.get('page_number')
+            text = (page.get('text') or '').strip()
+            is_unreadable = bool(page.get('is_unreadable') or not text)
+            ocr_failed = bool(page.get('ocr_failed'))
+            ocr_attempted = bool(page.get('ocr_attempted'))
+            reason = page.get('unreadable_reason') or ('ocr_failed' if ocr_failed else ('blank_page' if not text else 'unreadable'))
+            if is_unreadable or ocr_failed or (ocr_attempted and not text):
+                entry = {
+                    'page_number': p_num,
+                    'local_page_number': page.get('local_page_number', p_num),
+                    'file_index': page.get('file_index'),
+                    'source_file': page.get('source_file', ''),
+                    'reason': reason,
+                    'ocr_attempted': ocr_attempted,
+                    'ocr_failed': ocr_failed,
+                    'ocr_error': page.get('ocr_error'),
+                }
+                unreadable_pages.append(entry)
+                if ocr_failed or (ocr_attempted and not text):
+                    ocr_failures.append(entry)
 
+    emit('document_segmentation')
+    # 3. تقطيع النص لفقرات مع الحفاظ على الصفحات
+    with stage('paragraph_segmentation', pages=len(pages_data or [])) as timing:
+        if pages_data:
+            segments_list = segment_pages(pages_data, min_words=settings['min_sentence_words'])
+        else:
+            # إذا ورد نص خالص بدون صفحات
+            sents = split_sentences(cleaned_text, min_words=settings['min_sentence_words'])
+            segments_list = [
+                DocumentSegment(
+                    segment_number=i + 1,
+                    page_number=None,
+                    raw_text=s,
+                    normalized_light=normalize_light(s),
+                    normalized_aggressive=normalize_aggressive(s),
+                    word_count=len(s.split())
+                )
+                for i, s in enumerate(sents)
+            ]
+        timing['segments'] = len(segments_list)
+
+    emit('reference_retrieval', int(len(segments_list) * 0.1), len(segments_list), stage_label='استرجاع المراجع: فحص وتحميل فهرس المقاطع المرجعية')
     index_data = get_pipeline_index(shingle_size=settings['shingle_size'])
     retriever: CandidateRetriever = index_data['retriever']
     persistent_retrieval = index_data.get('persistent_retrieval')
+    disk_engine = index_data.get('disk_engine')
+    # Pin the disk fallback's vector snapshot to this scan. Its loader reads
+    # the full corpus even when the process-wide matrix cache is already warm.
+    if disk_engine is not None:
+        from app.services.embedding_store_service import get_active_corpus_embeddings
+        disk_corpus = cache(get_active_corpus_embeddings)
     segment_id_to_position = index_data.get('segment_id_to_position', {})
     corpus_shingles = index_data['corpus_shingles']
     corpus_light_texts = index_data['corpus_light_texts']
@@ -448,29 +621,54 @@ def analyze_academic_document(
     tfidf_matrix = index_data['tfidf_matrix']
     corpus_embeddings = index_data.get('corpus_embeddings')
 
-    review_history_index = _get_review_history_index(settings)
+    emit('review_history_index')
+    review_history_index = _get_review_history_index(
+        settings,
+        lambda completed, total: emit('review_history_embeddings', completed, total),
+    )
+    emit('reference_retrieval', int(len(segments_list) * 0.3), len(segments_list), stage_label='استرجاع المراجع: تم تجهيز الفهرس المعجمي بنجاح')
 
     semantic_query_embeddings = None
     if settings.get('enable_semantic_model', False) and (
         corpus_embeddings is not None or review_history_index.get('embeddings') is not None
     ):
-        semantic_query_embeddings = compute_embeddings(
-            [seg.raw_text for seg in segments_list],
-            role='query',
-        )
+        query_texts = [seg.raw_text for seg in segments_list]
+        total_q = len(query_texts)
+        chunk_size = 32
+        all_embeds = []
+        for c_start in range(0, total_q, chunk_size):
+            c_end = min(c_start + chunk_size, total_q)
+            c_chunk = query_texts[c_start:c_end]
+            with stage('query_embeddings', announce=True, segments=len(c_chunk), offset=c_start):
+                c_em = compute_embeddings(c_chunk, role='query')
+            all_embeds.append(c_em)
+            prog_count = int(len(segments_list) * (0.30 + 0.65 * (c_end / total_q)))
+            emit('reference_retrieval', prog_count, len(segments_list),
+                 stage_label=f'استرجاع المراجع: تجهيز المتجهات الدلالية ({c_end} من {total_q})')
+        import numpy as np
+        semantic_query_embeddings = np.vstack(all_embeds) if all_embeds else None
 
-    # Build the allowed corpus set once, then evaluate semantic fallbacks in
-    # small batches on demand.  A batch is only calculated when at least one
-    # segment in it reaches Stage C, so direct/lexical matches keep their fast
-    # path while semantic-heavy documents use efficient matrix multiplication.
+    emit('reference_retrieval', len(segments_list), len(segments_list), stage_label='اكتمل استرجاع المرشحين بنجاح')
+
+    # Precompute high-speed batched vector search for all segments at once
     semantic_candidates = []
     semantic_batch_size = 64
     semantic_batch_cache: dict[int, list] = {}
+    batch_semantic_top_indices = None
+    batch_semantic_top_scores = None
     if semantic_query_embeddings is not None and corpus_embeddings is not None:
         semantic_candidates = [
             idx for idx, meta in enumerate(corpus_metadata)
             if not excluded_doc_ids or meta['doc_id'] not in excluded_doc_ids
         ]
+        if semantic_candidates:
+            with stage('batch_semantic_vector_search', announce=True, segments=len(segments_list)):
+                batch_semantic_top_indices, batch_semantic_top_scores = fast_batch_vector_search(
+                    semantic_query_embeddings,
+                    corpus_embeddings,
+                    top_k=int(settings.get('max_candidate_retrieval', 50)),
+                    candidate_indices=semantic_candidates,
+                )
 
     total_words = 0
     copied_words = 0
@@ -493,6 +691,11 @@ def analyze_academic_document(
     common_mode = settings.get('common_text_filter_mode', 'span_level')
     retrieval_mode = settings.get('candidate_retrieval_mode', 'dual_channel')
 
+    emit('plagiarism_matching', 0, len(segments_list))
+    allowed_doc_ids = (
+        {meta['doc_id'] for meta in corpus_metadata if meta['doc_id'] not in excluded_doc_ids}
+        if excluded_doc_ids else None
+    )
     for segment_index, seg in enumerate(segments_list):
         w_count = seg.word_count
         total_words += w_count
@@ -535,21 +738,29 @@ def analyze_academic_document(
         alignment_candidate_indices: list[int] = []
         lexical_match_found = False
 
-        # 0. فحص واستبعاد النصوص المؤسسية الشائعة على مستوى المقاطع (EXP-03)
-        front_matter_reason = classify_non_substantive_academic_text(seg.raw_text)
-        if front_matter_reason:
-            seg_dict['status'] = 'suppressed'
-            seg_dict['match_type'] = 'NON-SUBSTANTIVE FRONT MATTER'
-            seg_dict['is_common_phrase'] = True
-            seg_dict['exclusion_reason'] = front_matter_reason
-            seg_dict['evaluated_word_count'] = 0
+        section = (
+            sections.get((seg.file_index, seg.page_number))
+            or sections.get((None, seg.page_number))
+            or (sections.get((0, seg.page_number)) if seg.file_index in (0, None) else None)
+        )
+        if section and section['excluded']:
+            seg_dict.update(
+                status='bibliography' if section['section'] == 'references' else 'suppressed',
+                is_bibliography=section['section'] == 'references',
+                academic_section_excluded=True,
+                exclusion_reason=section['section'],
+                evaluated_word_count=0,
+                evaluated_token_count=0,
+            )
             processed_segments.append(seg_dict)
+            emit('plagiarism_matching', segment_index + 1, len(segments_list))
             continue
 
         substantive_text, has_common, extracted_spans = filter_common_spans(
             seg.raw_text,
             min_substantive_words=settings.get('min_sentence_words', 4),
-            mode=common_mode
+            mode=common_mode,
+            preserve_institutional_names=True,
         )
 
         if has_common and not substantive_text.strip():
@@ -559,6 +770,7 @@ def analyze_academic_document(
             seg_dict['common_spans'] = extracted_spans
             seg_dict['evaluated_word_count'] = 0
             processed_segments.append(seg_dict)
+            emit('plagiarism_matching', segment_index + 1, len(segments_list))
             continue
 
         if has_common and substantive_text.strip():
@@ -644,12 +856,6 @@ def analyze_academic_document(
                 and persistent_retrieval is not None
             ):
                 try:
-                    allowed_doc_ids = None
-                    if excluded_doc_ids:
-                        allowed_doc_ids = {
-                            meta['doc_id'] for meta in corpus_metadata
-                            if meta['doc_id'] not in excluded_doc_ids
-                        }
                     token_candidates = map_persistent_candidates(
                         persistent_retrieval, eval_light, segment_id_to_position,
                         top_k=settings['max_candidate_retrieval'],
@@ -657,17 +863,50 @@ def analyze_academic_document(
                     )
                 except Exception as exc:
                     logger.warning("تعذر بحث BM25 الدائم؛ سيستخدم الاسترجاع المتوافق: %s", exc)
-            if not token_candidates:
+            if not token_candidates and disk_engine is not None and not corpus_metadata:
+                try:
+                    q_vector = (
+                        semantic_query_embeddings[segment_index]
+                        if semantic_query_embeddings is not None and segment_index < len(semantic_query_embeddings)
+                        else None
+                    )
+                    hybrid_sids = disk_engine.search_candidates_hybrid(
+                        query_text=eval_light,
+                        query_embedding=q_vector,
+                        top_k=settings['max_candidate_retrieval'],
+                        excluded_doc_ids=excluded_doc_ids,
+                        corpus_provider=disk_corpus,
+                    )
+                    token_candidates = [
+                        segment_id_to_position[sid]
+                        for sid in hybrid_sids
+                        if sid in segment_id_to_position
+                    ]
+                except Exception as exc:
+                    logger.debug("Disk engine search notice: %s", exc)
+            if not token_candidates and retriever is not None:
                 token_candidates = retriever.retrieve_candidates(
                     eval_light,
                     top_k=settings['max_candidate_retrieval'],
                     mode=retrieval_mode
                 )
+
+            # High-Speed Hybrid Retrieval (Dual-Path Strategy):
+            # Path A: Fast Lexical Retrieval (token_candidates from inverted index)
+            # Path B: Fast Pre-computed Semantic Vector Retrieval
+            if batch_semantic_top_indices is not None and segment_index < len(batch_semantic_top_indices):
+                sem_cands = batch_semantic_top_indices[segment_index].tolist()
+                combined_cands = list(dict.fromkeys(token_candidates + sem_cands))[:60]
+            else:
+                combined_cands = token_candidates
+
             if excluded_doc_ids:
                 token_candidates = [
-                    cand_idx for cand_idx in token_candidates
-                    if corpus_metadata[cand_idx]['doc_id'] not in excluded_doc_ids
+                    cand_idx for cand_idx in combined_cands
+                    if cand_idx < len(corpus_metadata) and corpus_metadata[cand_idx]['doc_id'] not in excluded_doc_ids
                 ]
+            else:
+                token_candidates = [cand_idx for cand_idx in combined_cands if cand_idx < len(corpus_metadata)]
             if token_candidates:
                 res_b = match_lexical_paraphrase(
                     query_norm_text=eval_light,
@@ -730,75 +969,102 @@ def analyze_academic_document(
             and semantic_query_embeddings is not None
             and corpus_embeddings is not None
         ):
-            stage_c_candidates = semantic_candidates
-            hybrid_enabled = bool(settings.get('enable_hybrid_semantic_retrieval', False))
-            if hybrid_enabled:
-                # E5 ranks the complete allowed corpus rather than only BM25
-                # output, so lexical misses remain recoverable candidates.
-                semantic_ranked = rank_semantic_candidates(
-                    semantic_query_embeddings[segment_index], corpus_embeddings,
-                    candidate_indices=semantic_candidates,
-                    top_k=int(settings.get('hybrid_semantic_top_k', 50)),
-                )
-                stage_c_candidates = reciprocal_rank_fusion(
-                    {'bm25': token_candidates, 'e5': [item[0] for item in semantic_ranked]},
-                    top_k=int(settings.get('hybrid_semantic_top_k', 50)),
-                    rrf_k=int(settings.get('hybrid_rrf_k', 60)),
-                ) or semantic_candidates
+            threshold = max(float(settings['semantic_threshold']), float(config.SEMANTIC_MODEL_MIN_SCORE))
+            res_c = None
+            if batch_semantic_top_indices is not None and segment_index < len(batch_semantic_top_indices):
+                sem_indices = batch_semantic_top_indices[segment_index]
+                sem_scores = batch_semantic_top_scores[segment_index]
+                semantic_ranked = [
+                    (int(sem_indices[k]), float(sem_scores[k]))
+                    for k in range(len(sem_indices))
+                ]
                 seg_dict['semantic_candidate_evidence'] = build_semantic_evidence(
                     semantic_ranked, corpus_metadata,
                     limit=int(settings.get('semantic_evidence_limit', 5)),
                 )
-                # Candidate sets differ per segment; use the established scalar
-                # comparison rather than a batch cache keyed only by batch start.
-                res_c = match_semantic_similarity(
-                    query_text=seg.raw_text,
-                    candidate_indices=stage_c_candidates,
-                    corpus_texts=corpus_light_texts,
-                    corpus_embeddings=corpus_embeddings,
-                    threshold=settings['semantic_threshold'],
-                    query_embedding=semantic_query_embeddings[segment_index],
-                )
+                for cand_idx, score in semantic_ranked[:10]:
+                    if score < threshold:
+                        break
+                    meta = corpus_metadata[cand_idx]
+                    if accept_semantic_paraphrase(
+                        substantive_text or seg.raw_text,
+                        meta['raw_text'],
+                        score,
+                        settings['semantic_threshold'],
+                    ):
+                        res_c = (cand_idx, score, 'SEMANTIC SIMILARITY / POSSIBLE PARAPHRASE')
+                        break
             else:
-                batch_start = (segment_index // semantic_batch_size) * semantic_batch_size
-                if batch_start not in semantic_batch_cache:
-                    batch_end = min(batch_start + semantic_batch_size, len(segments_list))
-                    semantic_batch_cache[batch_start] = batch_match_semantic_similarity(
-                        query_embeddings=semantic_query_embeddings[batch_start:batch_end],
+                stage_c_candidates = semantic_candidates
+                hybrid_enabled = bool(settings.get('enable_hybrid_semantic_retrieval', False))
+                if hybrid_enabled:
+                    # E5 ranks the complete allowed corpus rather than only BM25
+                    # output, so lexical misses remain recoverable candidates.
+                    semantic_ranked = rank_semantic_candidates(
+                        semantic_query_embeddings[segment_index], corpus_embeddings,
                         candidate_indices=semantic_candidates,
-                        corpus_embeddings=corpus_embeddings,
-                        threshold=settings['semantic_threshold'],
+                        top_k=int(settings.get('hybrid_semantic_top_k', 50)),
                     )
-                batch_offset = segment_index - batch_start
-                batch_results = semantic_batch_cache[batch_start]
-                if batch_offset < len(batch_results):
-                    res_c = batch_results[batch_offset]
-                else:
-                    # Preserve the stable scalar path if a malformed batch ever
-                    # returns fewer entries than requested.
+                    stage_c_candidates = reciprocal_rank_fusion(
+                        {'bm25': token_candidates, 'e5': [item[0] for item in semantic_ranked]},
+                        top_k=int(settings.get('hybrid_semantic_top_k', 50)),
+                        rrf_k=int(settings.get('hybrid_rrf_k', 60)),
+                    ) or semantic_candidates
+                    seg_dict['semantic_candidate_evidence'] = build_semantic_evidence(
+                        semantic_ranked, corpus_metadata,
+                        limit=int(settings.get('semantic_evidence_limit', 5)),
+                    )
+                    # Candidate sets differ per segment; use the established scalar
+                    # comparison rather than a batch cache keyed only by batch start.
                     res_c = match_semantic_similarity(
                         query_text=seg.raw_text,
-                        candidate_indices=semantic_candidates,
+                        candidate_indices=stage_c_candidates,
                         corpus_texts=corpus_light_texts,
                         corpus_embeddings=corpus_embeddings,
                         threshold=settings['semantic_threshold'],
                         query_embedding=semantic_query_embeddings[segment_index],
                     )
-            if res_c:
-                cand_idx, score, _match_type = res_c
-                meta = corpus_metadata[cand_idx]
-                if not accept_semantic_paraphrase(
-                    substantive_text or seg.raw_text,
-                    meta['raw_text'],
-                    score,
-                    settings['semantic_threshold'],
-                ):
-                    res_c = None
+                else:
+                    batch_start = (segment_index // semantic_batch_size) * semantic_batch_size
+                    if batch_start not in semantic_batch_cache:
+                        batch_end = min(batch_start + semantic_batch_size, len(segments_list))
+                        semantic_batch_cache[batch_start] = batch_match_semantic_similarity(
+                            query_embeddings=semantic_query_embeddings[batch_start:batch_end],
+                            candidate_indices=semantic_candidates,
+                            corpus_embeddings=corpus_embeddings,
+                            threshold=settings['semantic_threshold'],
+                        )
+                    batch_offset = segment_index - batch_start
+                    batch_results = semantic_batch_cache[batch_start]
+                    if batch_offset < len(batch_results):
+                        res_c = batch_results[batch_offset]
+                    else:
+                        # Preserve the stable scalar path if a malformed batch ever
+                        # returns fewer entries than requested.
+                        res_c = match_semantic_similarity(
+                            query_text=seg.raw_text,
+                            candidate_indices=semantic_candidates,
+                            corpus_texts=corpus_light_texts,
+                            corpus_embeddings=corpus_embeddings,
+                            threshold=settings['semantic_threshold'],
+                            query_embedding=semantic_query_embeddings[segment_index],
+                        )
+                if res_c:
+                    cand_idx, score, _match_type = res_c
+                    meta = corpus_metadata[cand_idx]
+                    if not accept_semantic_paraphrase(
+                        substantive_text or seg.raw_text,
+                        meta['raw_text'],
+                        score,
+                        settings['semantic_threshold'],
+                    ):
+                        res_c = None
 
             if res_c:
                 cand_idx, score, _match_type = res_c
                 meta = corpus_metadata[cand_idx]
                 doc_id = meta['doc_id']
+                match_found = True
                 seg_dict.update({
                     'source_id': doc_id,
                     'source_reference_id': meta.get('reference_id', ''),
@@ -938,9 +1204,14 @@ def analyze_academic_document(
             }
 
         processed_segments.append(seg_dict)
+        emit('plagiarism_matching', segment_index + 1, len(segments_list))
 
+    emit('paragraph_validation', 0, len(processed_segments))
     # 4. فحص واستبعاد أقسام المراجع الببليوغرافية
-    processed_segments, bib_count = filter_bibliography_sections(processed_segments)
+    if not pages_data and policy['references']:
+        processed_segments, bib_count = filter_bibliography_sections(processed_segments)
+    else:
+        bib_count = sum(bool(seg.get('is_bibliography')) for seg in processed_segments)
 
     # Stage 5: bibliography linkage is report enrichment, not a scoring gate.
     bibliography_entries = parse_bibliography_segments(processed_segments) if settings.get('enable_citation_intelligence', True) else []
@@ -963,6 +1234,19 @@ def analyze_academic_document(
             seg['citation_linkage_status'] = 'NO_CITATION'
             seg['source_verification_status'] = 'NOT_APPLICABLE'
 
+    # Bibliography suppression and citation enrichment can change classification.
+    # Publish only here, never from the matching loop.
+    for paragraph_id, segment in enumerate(processed_segments, 1):
+        if event_callback is not None:
+            event_callback({
+                'type': 'paragraph_result', 'paragraph_id': paragraph_id,
+                'similarity_score': segment['score'], 'status': 'completed',
+                'classification': segment['status'],
+                'is_bibliography': bool(segment.get('is_bibliography')),
+                'page_number': segment.get('page_number'),
+                'file_index': segment.get('file_index'),
+            })
+    emit('results_aggregation', len(processed_segments), len(processed_segments))
     # 5. حساب الإجماليات بدقة رياضية بعد استبعاد المراجع الببليوغرافية
     copied_words = 0
     para_words = 0
@@ -1086,70 +1370,128 @@ def analyze_academic_document(
         'details': [s['alert_message'] for s in exceeded_sources]
     }
 
+    emit('ai_detection')
     try:
-        if settings.get('enable_ai_research_mode', False):
-            from plagiarism_detector.ai_detection.analysis import analyze_document_ai_research
-            ai_analysis = analyze_document_ai_research(
-                raw_text,
-                pages_data=pages_data,
-                model_variant=settings.get('ai_research_model', 'nawaf_int8'),
-            )
-        else:
-            ai_analysis = unavailable_analysis(settings.get('enable_experimental_ai_writing_analysis', False))
+        # No independently validated authorship model is approved. Production
+        # analysis stays fail closed even for admins and legacy research flags.
+        # Explicit release research diagnostics remain separate from reports.
+        ai_analysis = unavailable_analysis(
+            settings.get('enable_experimental_ai_writing_analysis', False)
+            or settings.get('enable_ai_research_mode', False))
     except Exception as exc:
         logger.error('AI analysis failed; retaining the similarity result: %s', exc, exc_info=True)
         ai_analysis = public_ai_analysis({'reason': 'analysis_error'})
 
-    return {
-        'plagiarism_analysis': {'status': 'completed'},
-        'overall_pct': overall_pct,               # النسبة الكلية للاستلال
-        'problematic_pct': problematic_pct,       # نسبة الاستلال المشبوهة (غير الموثقة)
-        'copied_pct': copied_pct,                 # نسبة النسخ الحرفي
-        'paraphrase_pct': paraphrase_pct,         # نسبة إعادة الصياغة
-        'cited_pct': cited_pct,                   # نسبة الاقتباس الموثق السليم
-        'rejected_history_pct': rejected_history_pct,
-        'rejected_history_words': rejected_history_words,
-        'rejected_history_matches_count': sum(
-            1 for segment in processed_segments if segment.get('rejected_history_match')
-        ),
-        'rejected_history_sources': sorted(
-            rejected_history_sources.values(),
-            key=lambda item: item.get('max_pct', 0),
-            reverse=True,
-        ),
-        'total_words': total_words,
-        'scoring_version': 'stage2_aligned_token_coverage_v1',
-        'coverage_denominator_tokens': clean_total_tokens,
-        'coverage_numerator_tokens': matched_total_words,
-        # Raw Stage 2 coverage remains authoritative. Citation syntax and a
-        # bibliography link do not remove a token without explicit review.
-        'raw_lexical_similarity_pct': overall_pct,
-        'citation_adjusted_similarity_pct': overall_pct,
-        'citation_adjustment_applied_tokens': 0,
-        'bibliography_entries': bibliography_entries,
-        'raw_similarity_evidence': 'lexical aligned tokens only; semantic evidence is non-counting',
-        'copied_words': copied_words,
-        'paraphrased_words': para_words,
-        'cited_words': cited_words,
-        'problematic_words': problematic_words,
-        'segments': processed_segments,
-        'sources': sources_list,
-        'cheating': cheating_res,
-        'ai_analysis': ai_analysis,
-        'page_limit_alert': page_limit_alert,
-        'bibliography_segments_count': bib_count,
-        'application_version': versioning.APPLICATION_VERSION,
-        'engine_version': versioning.ENGINE_VERSION,
-        'detector_version': versioning.DETECTOR_VERSION,
-        'citation_engine_version': versioning.CITATION_ENGINE_VERSION,
-        'common_text_version': versioning.COMMON_TEXT_HANDLING_VERSION,
-        'normalization_version': versioning.NORMALIZATION_VERSION,
-        'candidate_retrieval_mode': retrieval_mode,
-        'common_text_filter_mode': common_mode,
-        'citation_filter_mode': citation_mode,
-        'settings_snapshot': dict(settings)
-        , 'exact_file_match': {
-            'detected': bool(exact_reference_match),
-            'method': 'sha256' if exact_reference_match else None
+    word_level_matched = int(round((matched_total_words / max(clean_total_tokens, 1)) * clean_total_words)) if clean_total_tokens else 0
+    word_ratio_pct = min(round((word_level_matched / max(clean_total_words, 1)) * 100, 1), 100.0) if clean_total_words else 0.0
+
+    emit('final_report_generation')
+    with stage('report_assembly', segments=len(processed_segments)):
+        return {
+            'plagiarism_analysis': {'status': 'completed'},
+            'overall_pct': overall_pct,               # النسبة الكلية للاستلال
+            'problematic_pct': problematic_pct,       # نسبة الاستلال المشبوهة (غير الموثقة)
+            'copied_pct': copied_pct,                 # نسبة النسخ الحرفي
+            'paraphrase_pct': paraphrase_pct,         # نسبة إعادة الصياغة
+            'cited_pct': cited_pct,                   # نسبة الاقتباس الموثق السليم
+            'rejected_history_pct': rejected_history_pct,
+            'rejected_history_words': rejected_history_words,
+            'rejected_history_matches_count': sum(
+                1 for segment in processed_segments if segment.get('rejected_history_match')
+            ),
+            'rejected_history_sources': sorted(
+                rejected_history_sources.values(),
+                key=lambda item: item.get('max_pct', 0),
+                reverse=True,
+            ),
+            'total_words': total_words,
+            'eligible_words': clean_total_words,
+            'excluded_words': max(0, total_words - clean_total_words),
+            'matched_eligible_words': matched_total_words,
+            'primary_similarity_pct': overall_pct,
+            'scoring_version': 'stage2_aligned_token_coverage_v1',
+            'coverage_denominator_tokens': clean_total_tokens,
+            'coverage_numerator_tokens': matched_total_words,
+            'eligible_tokens': clean_total_tokens,
+            'matched_eligible_tokens': matched_total_words,
+            'token_similarity_pct': overall_pct,
+            'word_level_matched_words': word_level_matched,
+            'word_ratio_similarity_pct': word_ratio_pct,
+            'scoring_breakdown': {
+                'metric_primary': 'stage2_aligned_token_coverage',
+                'token_coverage': {
+                    'numerator_tokens': matched_total_words,
+                    'denominator_tokens': clean_total_tokens,
+                    'similarity_pct': overall_pct,
+                    'formula': 'round((numerator_tokens / denominator_tokens) * 100, 1)'
+                },
+                'word_count_stats': {
+                    'total_words': total_words,
+                    'eligible_words': clean_total_words,
+                    'excluded_words': max(0, total_words - clean_total_words),
+                    'matched_words_estimate': word_level_matched,
+                    'word_ratio_similarity_pct': word_ratio_pct
+                }
+            },
+            # Raw Stage 2 coverage remains authoritative. Citation syntax and a
+            # bibliography link do not remove a token without explicit review.
+            'raw_lexical_similarity_pct': overall_pct,
+            'citation_adjusted_similarity_pct': overall_pct,
+            'citation_adjustment_applied_tokens': 0,
+            'bibliography_entries': bibliography_entries,
+            'raw_similarity_evidence': 'lexical aligned tokens only; semantic evidence is non-counting',
+            'copied_words': copied_words,
+            'paraphrased_words': para_words,
+            'cited_words': cited_words,
+            'problematic_words': problematic_words,
+            'segments': processed_segments,
+            'sources': sources_list,
+            'cheating': cheating_res,
+            'ai_analysis': ai_analysis,
+            'page_limit_alert': page_limit_alert,
+            'extraction_summary': {
+                'total_pages': len(pages_data) if pages_data else 1,
+                'readable_pages': (len(pages_data) - len(unreadable_pages)) if pages_data else 1,
+                'unreadable_pages_count': len(unreadable_pages),
+                'ocr_failures_count': len(ocr_failures),
+                'unreadable_pages': unreadable_pages,
+                'ocr_failures': ocr_failures,
+                'has_unreadable_pages': bool(unreadable_pages),
+                'has_ocr_failures': bool(ocr_failures),
+                'report_integrity_status': 'requires_review' if (unreadable_pages or ocr_failures) else 'verified',
+                'quality_warning': (
+                    f"تنبيه تدقيق أكاديمي: التقرير غير مكتمل ويتطلب مراجعة بشرية لوجود صفحات تعذر استخراج نصوصها بالكامل أو تعثر التعرف الضوئي عليها (الصفحات: {', '.join(str(f.get('local_page_number') or f.get('page_number')) for f in (ocr_failures or unreadable_pages))}). لا تُعد هذه الصفحات نصاً أصلياً حتى يتم فحصها يدوياً."
+                    if (unreadable_pages or ocr_failures) else None
+                ),
+            },
+            'report_integrity_status': 'requires_review' if (unreadable_pages or ocr_failures) else 'verified',
+            'quality_warning': (
+                f"تنبيه تدقيق أكاديمي: التقرير غير مكتمل ويتطلب مراجعة بشرية لوجود صفحات تعذر استخراج نصوصها بالكامل أو تعثر التعرف الضوئي عليها (الصفحات: {', '.join(str(f.get('local_page_number') or f.get('page_number')) for f in (ocr_failures or unreadable_pages))}). لا تُعد هذه الصفحات نصاً أصلياً حتى يتم فحصها يدوياً."
+                if (unreadable_pages or ocr_failures) else None
+            ),
+            'unreadable_pages': unreadable_pages,
+            'ocr_failures': ocr_failures,
+            'ocr_alert': {
+                'has_alert': bool(ocr_failures or [p for p in unreadable_pages if p.get('reason') != 'blank_page']),
+                'ocr_failures_count': len(ocr_failures),
+                'unreadable_pages_count': len(unreadable_pages),
+                'failed_pages': [f.get('local_page_number') or f.get('page_number') for f in (ocr_failures or unreadable_pages)],
+            },
+            'bibliography_segments_count': bib_count,
+            'academic_sections': list(sections.values()),
+            'academic_exclusions': policy,
+            'application_version': versioning.APPLICATION_VERSION,
+            'engine_version': versioning.ENGINE_VERSION,
+            'detector_version': versioning.DETECTOR_VERSION,
+            'citation_engine_version': versioning.CITATION_ENGINE_VERSION,
+            'common_text_version': versioning.COMMON_TEXT_HANDLING_VERSION,
+            'normalization_version': versioning.NORMALIZATION_VERSION,
+            'candidate_retrieval_mode': retrieval_mode,
+            'common_text_filter_mode': common_mode,
+            'citation_filter_mode': citation_mode,
+            'settings_snapshot': dict(settings)
+            , 'exact_file_match': {
+                'detected': bool(exact_reference_match),
+                'method': 'sha256' if exact_reference_match else None
+            }
         }
-    }

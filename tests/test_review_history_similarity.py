@@ -80,7 +80,7 @@ def test_rejected_history_is_separate_from_official_similarity(monkeypatch):
 def test_partial_history_matches_keep_official_and_rejected_tokens_independent(monkeypatch):
     from plagiarism_detector.detection.span_aligner import alignment_evidence, tokenize_original
     monkeypatch.setattr(report_builder, 'get_pipeline_index', lambda **_: _empty_reference_index())
-    monkeypatch.setattr(report_builder, '_get_review_history_index', lambda _: {})
+    monkeypatch.setattr(report_builder, '_get_review_history_index', lambda *_: {})
     preliminary = {**_history_segment('preliminary_accepted'), 'raw_text': 'تعتمد الدراسة على تحليل الأدلة الرقمية وربط النتائج'}
     rejected = {**_history_segment('rejected'), 'raw_text': 'وربط النتائج بالسياق المؤسسي لتحسين دقة القرارات'}
     def match(_text, _index, _settings, statuses, _embedding):
@@ -102,7 +102,7 @@ def test_partial_history_matches_keep_official_and_rejected_tokens_independent(m
 
 def test_semantic_review_history_never_fabricates_lexical_coverage(monkeypatch):
     monkeypatch.setattr(report_builder, 'get_pipeline_index', lambda **_: _empty_reference_index())
-    monkeypatch.setattr(report_builder, '_get_review_history_index', lambda _: {})
+    monkeypatch.setattr(report_builder, '_get_review_history_index', lambda *_: {})
     monkeypatch.setattr(report_builder, 'match_review_history_segment',
         lambda _text, _index, _settings, statuses, _embedding:
             (_history_segment(next(iter(statuses))), 0.9, 'SEMANTIC PARAPHRASE'))

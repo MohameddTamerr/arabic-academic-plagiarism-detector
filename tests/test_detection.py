@@ -6,13 +6,61 @@
 from plagiarism_detector.detection.shingle_matcher import (
     jaccard_similarity, match_exact_or_near_copy
 )
-from plagiarism_detector.detection.tfidf_matcher import match_lexical_paraphrase
+from plagiarism_detector.detection.tfidf_matcher import LocalTfidfBounds, match_lexical_paraphrase
 from plagiarism_detector.preprocessing.normalizer import (
     normalize_aggressive, normalize_light, get_shingles
 )
 from plagiarism_detector.reporting.page_allowance import compute_source_allowance
 from app.repositories import document_repo
 from app.services.paper_service import import_reference_paper
+
+
+def test_sequence_bound_preserves_the_threshold_and_first_tie():
+    from difflib import SequenceMatcher
+
+    query = 'aaaa bbbb cccc dddd'
+    near = 'aaaa bbbb cccc ddde'
+    texts = ['xxxx yyyy zzzz wwww', near, near]
+    expected = SequenceMatcher(None, query, near).ratio()
+
+    # The first candidate can only match the spaces. The other two have
+    # identical scores, exactly on the configured threshold.
+    result = match_exact_or_near_copy(
+        set(), query, [0, 2, 1], [set(), set(), set()], texts,
+        threshold=expected, min_sequence_ratio=expected,
+    )
+    assert result == (2, expected, 'NEAR COPY')
+
+
+def test_local_tfidf_bound_preserves_legacy_matches_and_misses(monkeypatch):
+    from plagiarism_detector.detection import tfidf_matcher
+
+    texts = [
+        'المناهج البحثية الجديدة تدعم إدارة الأزمات',
+        'المناهج البحثية الحديثة تضع معايير واضحة',
+        'إدارة المخاطر المالية تدعم التخطيط المستقبلي',
+    ] * 100
+    candidates = list(range(len(texts)))
+    related = 'المناهج البحثية الجديدة تدعم إدارة الأزمات'
+    unmatched = 'تحليل البنية التحتية لخطوط نقل الطاقة الكهربائية'
+    match = match_lexical_paraphrase(related, candidates, texts)
+    assert match is not None
+    assert match_lexical_paraphrase(unmatched, candidates, texts) is None
+
+    bounds = LocalTfidfBounds(texts)
+    assert match_lexical_paraphrase(related, candidates, texts, local_tfidf_bounds=lambda: bounds) == match
+
+    refits = []
+    original = tfidf_matcher.TfidfVectorizer
+
+    def track_refit(*args, **kwargs):
+        refits.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tfidf_matcher, 'TfidfVectorizer', track_refit)
+    result = match_lexical_paraphrase(unmatched, candidates, texts, local_tfidf_bounds=lambda: bounds)
+    assert result is None
+    assert refits == []
 
 
 def test_jaccard_similarity_exact():

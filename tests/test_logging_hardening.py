@@ -79,7 +79,7 @@ def test_research_scan_status_never_becomes_error():
     # الحالات المسموحة حصراً
     allowed_statuses = {s.value for s in ScanStatus}
     assert 'error' not in allowed_statuses
-    assert allowed_statuses == {'queued', 'processing', 'completed', 'failed', 'interrupted'}
+    assert allowed_statuses == {'queued', 'processing', 'completed', 'failed', 'interrupted', 'cancelled'}
 
     # التحقق من دالة الانتقال
     assert validate_scan_transition('processing', 'failed') is True

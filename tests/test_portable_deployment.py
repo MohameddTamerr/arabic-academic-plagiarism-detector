@@ -69,7 +69,9 @@ def test_system_ping_endpoint(app_client):
     data = resp.get_json()
     assert data['status'] == 'ok'
     assert data['ready'] is True
-    assert data['version'] == '2.7.0'
+    from app.versioning import APPLICATION_VERSION
+    assert data['version'] == APPLICATION_VERSION
+    assert data['release_version'] == APPLICATION_VERSION
     assert 'app' in data
 
 

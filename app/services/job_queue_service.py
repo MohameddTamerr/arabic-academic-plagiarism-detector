@@ -541,6 +541,11 @@ def retry_job_manually(job_id: str, actor: str = 'admin') -> Tuple[bool, str, Op
 
         session.commit()
         logger.info(f"تمت إعادة جدولة المهمة {job_id} يدوياً بواسطة {actor}")
+        try:
+            from app.services import scan_service
+            scan_service.retry_scan_job(job_id)
+        except Exception as e:
+            logger.warning(f"تنبيه أثناء تشغيل إعادة الفحص للمهمة {job_id}: {e}")
         return True, "تمت إعادة جدولة المهمة بنجاح.", None
 
 
@@ -557,7 +562,11 @@ def recover_interrupted_jobs() -> int:
 
     with base_repo.get_session() as session:
         orphans = session.query(JobRecord).filter(
-            JobRecord.status.in_([JobStatus.RUNNING, JobStatus.CANCEL_REQUESTED])
+            or_(
+                JobRecord.status.in_([JobStatus.RUNNING, JobStatus.CANCEL_REQUESTED]),
+                and_(JobRecord.status == JobStatus.QUEUED,
+                     JobRecord.job_type.in_([JobType.SCAN, JobType.BATCH_SCAN, JobType.THESIS_SCAN])),
+            )
         ).all()
 
         for job in orphans:
@@ -567,6 +576,17 @@ def recover_interrupted_jobs() -> int:
             job.safe_error_message = "انقطعت المهمة نتيجة إغلاق أو إعادة تشغيل الخادم."
             job.stage = "منقطع"
             recovered_count += 1
+
+            # مزامنة الحالة مع سجل البحث لضمان استدامة الرؤية للمستخدم
+            try:
+                from app.models.research_schema import Research
+                res = session.query(Research).filter(
+                    (Research.scan_job_id == job.id) | (Research.id == job.research_id)
+                ).first()
+                if res and res.scan_status != 'completed':
+                    res.scan_status = 'interrupted'
+            except Exception as e:
+                logger.debug(f"Could not sync research status for interrupted job {job.id}: {e}")
 
         if recovered_count > 0:
             session.commit()
@@ -689,10 +709,13 @@ def cleanup_completed_jobs(retention_days: Optional[int] = None) -> int:
     cutoff = _utcnow() - timedelta(days=days)
 
     with base_repo.get_session() as session:
-        deleted = session.query(JobRecord).filter(
-            JobRecord.status.in_([JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.FAILED]),
-            JobRecord.finished_at < cutoff
-        ).delete(synchronize_session=False)
+        from app.models.schema import ScanStreamRecord
+        expired = session.query(JobRecord.id).filter(
+            JobRecord.status.in_([JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.FAILED, JobStatus.INTERRUPTED]),
+            JobRecord.finished_at < cutoff,
+        )
+        session.query(ScanStreamRecord).filter(ScanStreamRecord.job_id.in_(expired)).delete(synchronize_session=False)
+        deleted = session.query(JobRecord).filter(JobRecord.id.in_(expired)).delete(synchronize_session=False)
 
         if deleted > 0:
             session.commit()

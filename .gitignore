@@ -84,3 +84,17 @@ secrets/
 Thumbs.db
 desktop.ini
 sample_pdf_text.txt
+
+# Local output and private research corpora
+/.venv/
+/.dev-data/
+/.playwright-cli/
+/output/
+/checkpoints/
+/FINAL_RELEASE/
+/tests/benchmark/academic_ai_writing_enhanced_dataset.json
+/tests/benchmark/academic_ai_writing_final_independent_benchmark.json
+/tests/benchmark/arabic_ai_writing_domain_dev_dataset.json
+/tests/benchmark/arabic_ai_writing_large_benchmark.json
+/tests/benchmark/hard_arabic_ai_dev_dataset.json
+/tests/benchmark/hard_arabic_ai_evaluation_benchmark.json

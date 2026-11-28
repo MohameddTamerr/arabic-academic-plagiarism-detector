@@ -75,6 +75,10 @@ def export_report_to_html(report: dict) -> str:
             bg = '#ecfdf5'
             border = '#10b981'
             badge = "<span class='badge badge-cite'>اقتباس موثق بنظام التوثيق</span>"
+        elif seg.get('academic_section_excluded'):
+            bg = '#f1f5f9'
+            border = '#94a3b8'
+            badge = "<span class='badge badge-bib'>قسم أكاديمي مستبعد من حساب التشابه</span>"
         elif seg.get('is_bibliography'):
             bg = '#f1f5f9'
             border = '#94a3b8'
@@ -122,10 +126,24 @@ def export_report_to_html(report: dict) -> str:
     alert_box = ""
     if page_alert.get('has_limit_exceeded'):
         details_list = "".join(f"<li>{html.escape(d)}</li>" for d in page_alert.get('details', []))
-        alert_box = f"""
+        alert_box += f"""
         <div class="alert-box">
-            <strong>⚠️ تنبيه أكاديمي - تجاوز الحد المسموح للاقتباس من مرجع واحد (5 صفحات):</strong>
+            <strong>[تنبيه أكاديمي] تجاوز الحد المسموح للاقتباس من مرجع واحد (5 صفحات):</strong>
             <ul>{details_list}</ul>
+        </div>
+        """
+
+    # تنبيه جودة التعرف الضوئي (OCR) والصفحات غير المقروءة
+    integrity_status = report.get('report_integrity_status', 'verified')
+    ocr_failures = report.get('ocr_failures', [])
+    unreadable_pages = report.get('unreadable_pages', [])
+    if integrity_status == 'requires_review' or ocr_failures or unreadable_pages:
+        failed_pgs = [str(f.get('local_page_number') or f.get('page_number')) for f in (ocr_failures or unreadable_pages)]
+        pages_str = '، '.join(failed_pgs) if failed_pgs else 'غير محدد'
+        alert_box += f"""
+        <div class="alert-box" style="background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; margin-bottom: 12px;">
+            <strong>[حالة اعتماد التقرير: يتطلب مراجعة بشرية إجبارية]:</strong>
+            لوجود صفحات تعذر استخراج نصوصها أو تعثر التعرف الضوئي عليها (الصفحات: {pages_str})، يُعد هذا التقرير غير مكتمل وتعتبر نسبة الاستلال أولية ومشروطة بالمراجعة اليدوية؛ ولا تُعامل الصفحات غير المقروءة كنص أصلي.
         </div>
         """
 
@@ -133,7 +151,7 @@ def export_report_to_html(report: dict) -> str:
 <html dir="rtl" lang="ar">
 <head>
     <meta charset="UTF-8">
-    <title>تقرير كشف الاستلال العلمي والأمانة الأكاديمية - {title}</title>
+    <title>RAASID | راصد — تقرير فحص التشابه النصي والاقتباس العلمي - {title}</title>
     <style>
         body {{
             font-family: 'Cairo', 'Segoe UI', Tahoma, sans-serif;
@@ -271,8 +289,8 @@ def export_report_to_html(report: dict) -> str:
     <div class="report-header">
         <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #0f2b5c; padding-bottom: 16px;">
             <div>
-                <h1 style="color: #0f2b5c; margin: 0 0 6px 0; font-size: 22px;">تقرير كشف الاستلال العلمي والأمانة الأكاديمية</h1>
-                <p style="margin: 0; color: #64748b; font-size: 13px;">نظام الفحص الأكاديمي المؤسسي (Tamper-Evident Academic Integrity)</p>
+                <h1 style="color: #0f2b5c; margin: 0 0 6px 0; font-size: 22px;">RAASID | راصد — تقرير فحص التشابه النصي والاقتباس العلمي</h1>
+                <p style="margin: 0; color: #64748b; font-size: 13px;">المنظومة الإلكترونية لفحص التشابه النصي والاقتباس العلمي (Tamper-Evident Academic Integrity)</p>
             </div>
             <div style="text-align: left;">
                 <div style="font-weight: 700; color: #0f2b5c;">رقم التقرير: #{rep_id} (إصدار {rev_no})</div>
@@ -358,6 +376,11 @@ def export_report_to_html(report: dict) -> str:
     <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 24px;">
         <h3 style="color: #0f2b5c; margin-top: 0; margin-bottom: 16px;">شواهد النصوص والفقرات المستخرجة</h3>
         {evidence_body}
+    </div>
+
+    <!-- تذييل التقرير المؤسسي -->
+    <div style="text-align: center; margin-top: 24px; padding: 16px; color: #64748b; font-size: 12px; border-top: 1px solid #e2e8f0;">
+        RAASID | راصد — المنظومة الإلكترونية لفحص التشابه النصي والاقتباس العلمي
     </div>
 </body>
 </html>

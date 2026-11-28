@@ -126,7 +126,7 @@ def check_local_confirmation(confirmed_flag: bool = False, interactive: bool = T
     if confirmed_flag:
         return True
 
-    if not interactive or not sys.stdin.isatty():
+    if not interactive or not getattr(sys.stdin, 'isatty', lambda: False)():
         return False
 
     print("\n" + "=" * 70)
@@ -163,7 +163,9 @@ def perform_emergency_admin_reset(
     6. توثيق الحدث في سجل التدقيق المؤسسي دون كشف الأسرار.
     """
     # 1. التحقق من صلاحيات مسؤول ويندوز المرتفعة
-    if not bypass_elevation_for_test and not is_windows_admin():
+    testing_bypass = (bypass_elevation_for_test and os.environ.get('TESTING') == '1'
+                      and not getattr(sys, 'frozen', False))
+    if not testing_bypass and not is_windows_admin():
         err_msg = (
             "خطأ أمني: يتطلب إجراء الاسترداد الطارئ لحساب المدير صلاحيات مسؤول نظام التشغيل Windows (Run as Administrator).\n"
             "يرجى تشغيل موجه الأوامر (CMD أو PowerShell) كمسؤول وإعادة المحاولة."
@@ -181,7 +183,7 @@ def perform_emergency_admin_reset(
     # 3. استلام والتحقق من كلمة المرور الجديدة
     chosen_password = new_password
     if not chosen_password:
-        if interactive and sys.stdin.isatty():
+        if interactive and getattr(sys.stdin, 'isatty', lambda: False)():
             try:
                 p1 = getpass.getpass("أدخل كلمة المرور الجديدة لمدير المنظومة: ")
                 p2 = getpass.getpass("تأكيد كلمة المرور الجديدة: ")
@@ -214,6 +216,10 @@ def perform_emergency_admin_reset(
         if target_user:
             c.execute("SELECT id, username, full_name, role, session_version FROM users WHERE LOWER(username) = LOWER(?)", (target_user.strip(),))
             admin_row = c.fetchone()
+            if not admin_row:
+                return False, {}, 'لم يتم العثور على حساب المدير المحدد.', 'USER_NOT_FOUND'
+            if admin_row[3] not in ('system_admin', 'admin'):
+                return False, {}, 'الحساب المحدد ليس حساب مدير.', 'NOT_ADMIN'
 
         if not admin_row:
             # البحث عن المدير القائم ذي أعلى صلاحية
@@ -258,7 +264,7 @@ def perform_emergency_admin_reset(
         raw_secret_bytes = secrets.token_bytes(32)
         raw_secret_hex = raw_secret_bytes.hex()
         formatted_code = format_manual_code(raw_secret_hex)
-        chosen_pin = recovery_pin.strip() if (recovery_pin and recovery_pin.strip().isdigit() and 6 <= len(recovery_pin.strip()) <= 10) else "123456"
+        chosen_pin = recovery_pin.strip() if (recovery_pin and recovery_pin.strip().isdigit() and 6 <= len(recovery_pin.strip()) <= 10) else ''.join(secrets.choice('0123456789') for _ in range(8))
 
         public_cred_id = f"RC-{now_dt.year}-{secrets.token_hex(6).upper()}"
         secret_verifier = hash_secret_argon2(raw_secret_hex)

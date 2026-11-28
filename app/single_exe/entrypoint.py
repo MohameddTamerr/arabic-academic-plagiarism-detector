@@ -15,6 +15,8 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+_runtime_entry = time.perf_counter()
+
 
 def _write_early_startup_error(exc_type, exc_value, exc_traceback):
     """Persist import-time failures that occur before AppController is created."""
@@ -52,6 +54,14 @@ if sys.stderr is None:
 # 1. دعم تجميد العمليات المتعددة في ويندوز (إلزامي كأول استدعاء)
 multiprocessing.freeze_support()
 
+if '--word-preview-worker' in sys.argv:
+    from app.single_exe.preview_worker import main as preview_main
+    sys.exit(preview_main())
+
+if '--release-self-test' in sys.argv:
+    from tools.phase1_runtime_probe import main as release_probe
+    sys.exit(release_probe())
+
 # 2. فحص ما إذا كانت العملية استدعاءً لعامل فحص داخلي
 if '--worker' in sys.argv:
     w_idx = sys.argv.index('--worker')
@@ -84,20 +94,21 @@ if any(arg in sys.argv for arg in ['--reset-admin', '--admin-reset', '--recover-
 
     try:
         if ctypes.windll.kernel32.AttachConsole(-1):
+            sys.stdin = open('CONIN$', 'r', encoding='utf-8', errors='replace')
             sys.stdout = open('CONOUT$', 'w', encoding='utf-8', errors='replace')
             sys.stderr = open('CONOUT$', 'w', encoding='utf-8', errors='replace')
     except Exception:
         pass
 
     # 1. اشتراط صلاحيات مسؤول نظام التشغيل Windows المرتفعة
-    bypass_elevation = ('--bypass-elevation-for-test' in sys.argv)
-    if not bypass_elevation and not is_windows_admin():
+    # Test bypasses are never exposed by the shipped command-line entry point.
+    if not is_windows_admin():
         elev_err = (
             "خطأ أمني: يتطلب إجراء الاسترداد الطارئ لحساب المدير تشغيل العملية بصلاحيات مسؤول نظام التشغيل Windows (Run as Administrator).\n"
             "Security Error: Elevated Windows Administrator privileges are required to perform emergency recovery."
         )
         print("\n" + "=" * 70, flush=True)
-        print(" [!] أكاديمية الشرطة — كلية الدراسات العليا", flush=True)
+        print(" [!] RAASID | راصد — المنظومة الإلكترونية لفحص التشابه النصي والاقتباس العلمي", flush=True)
         print(" [!] " + elev_err, flush=True)
         print("=" * 70 + "\n", flush=True)
         if '--no-popup' not in sys.argv and not os.environ.get('CI'):
@@ -127,7 +138,7 @@ if any(arg in sys.argv for arg in ['--reset-admin', '--admin-reset', '--recover-
     roaming_db = Path.home() / 'AppData' / 'Roaming' / 'ArabicPlagiarismDetector' / 'papers.db'
     local_db = Path(root_path) / 'papers.db'
 
-    candidate_dbs = [db for db in [data_db, roaming_db, local_db] if db.exists()]
+    candidate_dbs = [data_db] if data_db.exists() else []
     if not candidate_dbs:
         print("[!] لم يتم العثور على قاعدة بيانات مهيأة للاسترداد.", flush=True)
         sys.exit(1)
@@ -142,7 +153,7 @@ if any(arg in sys.argv for arg in ['--reset-admin', '--admin-reset', '--recover-
             confirmed=confirmed,
             interactive=True,
             recovery_pin=recovery_pin,
-            bypass_elevation_for_test=bypass_elevation
+            bypass_elevation_for_test=False
         )
         if ok:
             success = True
@@ -191,6 +202,7 @@ from app.single_exe.app_controller import AppController, is_port_in_use, configu
 
 
 def main():
+    _main_entry = time.perf_counter()
     # معالجة الوسائط السريعة
     is_headless = '--headless' in sys.argv or '--cli' in sys.argv
     port = int(os.environ.get('PORT', 5000))
@@ -200,7 +212,7 @@ def main():
                 port = int(arg.split('=', 1)[1])
             except ValueError:
                 pass
-    host = os.environ.get('HOST', '0.0.0.0')
+    host = os.environ.get('HOST', '127.0.0.1')
 
     controller = AppController(host=host, port=port, num_workers=configured_worker_count())
 
@@ -216,6 +228,19 @@ def main():
     # 2. بدء تشغيل المنظومة بصمت (Waitress + Workers + DB Init)
     try:
         controller.start(auto_open_browser=(not is_headless))
+        if os.environ.get('RAASID_PROFILE_STARTUP') == '1':
+            import json
+            profile_path = controller.logs_dir / 'startup-profile.json'
+            timings = {
+                'python_entry_to_main_seconds': round(_main_entry - _runtime_entry, 4),
+                **controller.startup_timings,
+                'analysis_engine_imported': 'plagiarism_detector.reporting.report_builder' in sys.modules,
+                'onnx_runtime_imported': 'onnxruntime' in sys.modules,
+            }
+            try:
+                profile_path.write_text(json.dumps(timings, indent=2), encoding='utf-8')
+            except OSError:
+                pass
     except Exception as e:
         import traceback
         import uuid
@@ -252,12 +277,12 @@ def main():
                 root = tk.Tk()
                 root.withdraw()
                 dialog_text = (
-                    f"⚠️ فشل بدء تشغيل المنظومة\n\n"
+                    f"فشل بدء تشغيل منظومة راصد\n\n"
                     f"{user_facing_msg}\n\n"
                     f"معرّف المرجع (Reference ID): {ref_id}\n"
                     f"مسار السجلات: {crash_log_path}"
                 )
-                messagebox.showerror("خطأ حرج في الإقلاع — منظومة فحص الاستلال", dialog_text)
+                messagebox.showerror("خطأ حرج في الإقلاع — منظومة راصد", dialog_text)
                 root.destroy()
             except Exception:
                 pass
@@ -284,7 +309,7 @@ def main():
 
 
     # وضع التشغيل الخلفي / الطرفي إذا تعذرت الواجهة الرسومية
-    print(f"[OK] Arabic Academic Plagiarism Detector is running on http://127.0.0.1:{port}")
+    print(f"[OK] RAASID | راصد is running on http://127.0.0.1:{port}")
     print("Press Ctrl+C to stop.")
 
     def handle_exit(sig, frame):

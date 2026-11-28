@@ -192,7 +192,8 @@ def is_common_institutional_text(text: str, mode: str = 'span_level') -> bool:
 def filter_common_spans(
     text: str,
     min_substantive_words: int = 4,
-    mode: str = 'span_level'
+    mode: str = 'span_level',
+    preserve_institutional_names: bool = False
 ) -> Tuple[str, bool, List[str]]:
     """
     تنقية المقاطع المشتركة واستخراج النص الموضوعي الحقيقي (Span-Level Extraction).
@@ -201,8 +202,14 @@ def filter_common_spans(
     if not text or not text.strip():
         return text, False, []
 
+    markers = _NORM_MARKERS
+    if preserve_institutional_names:
+        prefixes = tuple(normalize_aggressive(word) + ' ' for word in ('جامعة', 'كلية', 'أكاديمية', 'قسم', 'معهد'))
+        markers = [(raw, norm) for raw, norm in markers if not norm.startswith(prefixes)]
     if mode == 'baseline':
-        if is_common_institutional_text(text, mode='baseline'):
+        norm = normalize_aggressive(text)
+        if any(norm == marker or (marker in norm and len(norm) <= len(marker) + 15)
+               for _, marker in markers[:15]):
             return "", True, [text.strip()]
         return text, False, []
 
@@ -211,7 +218,7 @@ def filter_common_spans(
     found_spans = []
 
     # البحث عن الديباجات في بداية النص أو ضمنه واستبعادها
-    for raw_marker, norm_marker in _NORM_MARKERS:
+    for raw_marker, norm_marker in markers:
         # استخدام تعبير نمطي مرن للبحث عن الديباجة
         words = raw_marker.split()
         if not words:

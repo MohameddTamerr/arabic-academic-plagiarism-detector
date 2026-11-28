@@ -202,7 +202,7 @@ DEFAULT_SETTINGS = {
     'shingle_size': 4,                     # حجم متوالية الكلمات لكشف النسخ الحرفي (4 أنسب للعربي)
     'jaccard_threshold': 0.33,             # عتبة النسخ الحرفي (Jaccard >= 33%) — خُفِّضت لتناسب التصريف العربي
     'tfidf_threshold': 0.35,               # عتبة إعادة الصياغة اللفظية (Cosine >= 35%)
-    'semantic_threshold': 0.80,            # عتبة دلالية محافظة؛ تلتقط إعادة الصياغة القوية وتحد من تشابه الموضوع فقط
+    'semantic_threshold': 0.87,            # عتبة دلالية محافظة؛ تلتقط إعادة الصياغة القوية وتحد من تشابه الموضوع فقط
     'min_sentence_words': 4,               # الحد الأدنى لكلمات الجملة المعتبرة
     'allowed_similarity_pct': 20.0,        # النسبة الكلية المسموح بها للاستلال
     'words_per_page': 250,                 # معدل الكلمات التقديري لكل صفحة
@@ -232,9 +232,9 @@ DEFAULT_SETTINGS = {
     'enable_reviewer_evidence_workflow': False,
     # Stage 8 AI-writing analysis is intentionally unavailable until a
     # provenance-labelled Arabic academic dataset supports calibration.
-    'enable_experimental_ai_writing_analysis': False,
-    'enable_ai_research_mode': False,
-    'ai_research_model': 'nawaf_int8',
+    'enable_experimental_ai_writing_analysis': True,
+    'enable_ai_research_mode': True,
+    'ai_research_model': 'hybrid_ensemble',
     # CAMeL Tools integration option (Phase 2). Preserves standard fallback by default.
     'enable_camel_preprocessing': False,
     'camel_normalization_mode': 'standard',
@@ -320,6 +320,7 @@ PDF_PREVIEW_BROWSER_MAX_AGE = max(60, int(os.environ.get('PDF_PREVIEW_BROWSER_MA
 MAX_CONCURRENT_INDEX_BUILDS = int(os.environ.get('MAX_CONCURRENT_INDEX_BUILDS', 1))
 MAX_CONCURRENT_BACKUPS = int(os.environ.get('MAX_CONCURRENT_BACKUPS', 1))
 OCR_LOCK_TIMEOUT_SECONDS = int(os.environ.get('OCR_LOCK_TIMEOUT_SECONDS', 60))
+OCR_PAGE_TIMEOUT_SECONDS = max(1, int(os.environ.get('OCR_PAGE_TIMEOUT_SECONDS', 120)))
 OCR_LOCK_FILE = os.environ.get('OCR_LOCK_FILE', '')
 
 # سقف طابور المهام وضغط العمل الخلفي (Backpressure & Queue Limits)
@@ -341,7 +342,7 @@ HEALTH_AUTO_REFRESH_SECONDS = int(os.environ.get('HEALTH_AUTO_REFRESH_SECONDS', 
 AUDIT_ALERT_SUPPRESSION_SECONDS = int(os.environ.get('AUDIT_ALERT_SUPPRESSION_SECONDS', 300))  # كتم تكرار التنبيهات في سجل التدقيق
 
 # ─── إعدادات المصادقة وأمان الجلسات (Phase 14: Authentication & Session Hardening) ───
-AUTH_PASSWORD_MIN_LENGTH = int(os.environ.get('AUTH_PASSWORD_MIN_LENGTH', 12))  # الحد الأدنى لطول كلمة المرور
+AUTH_PASSWORD_MIN_LENGTH = int(os.environ.get('AUTH_PASSWORD_MIN_LENGTH', 8))  # الحد الأدنى لطول كلمة المرور (8 خانات)
 AUTH_SESSION_IDLE_TIMEOUT_MINUTES = int(os.environ.get('AUTH_SESSION_IDLE_TIMEOUT_MINUTES', 30))  # مهلة الخمول للجلسة
 AUTH_SESSION_MAX_LIFETIME_HOURS = int(os.environ.get('AUTH_SESSION_MAX_LIFETIME_HOURS', 8))  # السقف الزمني المطلق للجلسة
 AUTH_MAX_LOGIN_ATTEMPTS = int(os.environ.get('AUTH_MAX_LOGIN_ATTEMPTS', 5))  # محاولات الدخول الخاطئة للحساب قبل القفل المؤقت

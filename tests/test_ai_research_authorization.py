@@ -26,8 +26,8 @@ def test_ai_research_unauthorized_user_denied(monkeypatch):
         assert authorized is False, f"User {user} should NOT be authorized to enable AI research mode"
 
 
-def test_ai_research_authorized_admin(monkeypatch):
-    """System admins and unit managers can enable AI research mode when requested."""
+def test_ai_research_admin_cannot_override_validation(monkeypatch):
+    """System admins and unit managers cannot approve missing independent validation."""
     monkeypatch.setattr('app.routes.scan_routes.get_current_settings', lambda: {'enable_ai_research_mode': False})
 
     authorized_users = [
@@ -38,7 +38,7 @@ def test_ai_research_authorized_admin(monkeypatch):
 
     for user in authorized_users:
         authorized = is_ai_research_authorized(user, requested_enable=True)
-        assert authorized is True, f"Admin {user['role']} must be authorized to enable AI research mode"
+        assert authorized is False, f"Admin {user['role']} must not activate an unvalidated model"
 
 
 def test_ai_research_not_requested_returns_false():
@@ -48,7 +48,19 @@ def test_ai_research_not_requested_returns_false():
 
 
 def test_ai_research_institutional_setting_override(monkeypatch):
-    """If the institutional system setting has enable_ai_research_mode=True, it is allowed."""
+    """An institutional preference cannot replace independent model validation."""
     monkeypatch.setattr('app.routes.scan_routes.get_current_settings', lambda: {'enable_ai_research_mode': True})
     normal_user = {'id': 10, 'username': 'student_user', 'role': Role.EMPLOYEE}
-    assert is_ai_research_authorized(normal_user, requested_enable=True) is True
+    assert is_ai_research_authorized(normal_user, requested_enable=True) is False
+
+
+def test_ai_research_authorized_reviewer_when_enabled(monkeypatch):
+    """When enabled by admin in settings, authorized reviewers can opt-in to experimental AI research."""
+    monkeypatch.setattr('app.routes.scan_routes.get_current_settings', lambda: {'enable_ai_research_mode': True, 'ai_research_model': 'hybrid_ensemble'})
+
+    reviewer_user = {'id': 20, 'username': 'dr_tamer', 'role': Role.SENIOR_REVIEWER}
+    authorized = is_ai_research_authorized(reviewer_user, requested_enable=True)
+    assert authorized is True
+
+    admin_user = {'id': 1, 'username': 'sysadmin', 'role': Role.SYSTEM_ADMIN}
+    assert is_ai_research_authorized(admin_user, requested_enable=True) is True

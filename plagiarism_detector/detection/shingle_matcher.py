@@ -8,6 +8,7 @@
 
 from difflib import SequenceMatcher
 from typing import Optional
+from plagiarism_detector.scan_timing import timed
 
 
 def jaccard_similarity(set_a: set, set_b: set) -> float:
@@ -26,6 +27,16 @@ def sequence_ratio(text_a: str, text_b: str) -> float:
     return SequenceMatcher(None, text_a, text_b).ratio()
 
 
+def _lcs_length(query_positions: dict[str, int], candidate: str) -> int:
+    """Count a longest common subsequence using a bitset of DP row increases."""
+    row = 0
+    for char in candidate:
+        matches = row | query_positions.get(char, 0)
+        row = matches & ~(matches - ((row << 1) | 1))
+    return row.bit_count()
+
+
+@timed('lexical_shingles')
 def match_exact_or_near_copy(
     query_shingles: set[tuple],
     query_norm_text: str,
@@ -38,7 +49,7 @@ def match_exact_or_near_copy(
 ) -> Optional[tuple[int, float, str]]:
     """
     مقارنة المقطع المدخل بمجموعة المرشحين لكشف النسخ الحرفي أو شبه الحرفي.
-    يقيّم كلاً من Jaccard و SequenceMatcher على جميع المرشحين ويختار الأفضل عالمياً.
+    يختار أفضل نتيجة عالمياً مع استبعاد المقارنات التي لا يمكنها تحسين النتيجة.
     يرجع: (أفضل مؤشر مرشح، درجة التشابه من 0 إلى 1، نوع التطابق).
     """
     if not query_norm_text or not query_norm_text.strip():
@@ -51,9 +62,9 @@ def match_exact_or_near_copy(
     best_score = 0.0
     best_match_type = 'DIRECT COPY'
 
-    candidate_list = list(candidate_indices)
-
-    for idx in candidate_list:
+    query_length = len(query_norm_text)
+    query_positions: dict[str, int] | None = None
+    for idx in candidate_indices:
         cand_text = corpus_norm_texts[idx]
         if not cand_text or not cand_text.strip():
             continue
@@ -71,14 +82,35 @@ def match_exact_or_near_copy(
                 best_idx = idx
                 best_match_type = 'DIRECT COPY'
 
-        # 2. فحص SequenceMatcher على مستوى التسلسل الحرفي للكلمات
-        #    يُشغَّل على كل مرشح (ليس فقط عند فشل Jaccard) لضمان اختيار الأفضل عالمياً
+        if best_score == 1.0:
+            break  # No later candidate can beat the first perfect score.
+
+        # SequenceMatcher's ratio is 2 * matches / total characters.
+        # Its ordered matching blocks form a common subsequence. The shorter
+        # length and then the longest such subsequence bound the original ratio.
+        cand_length = len(cand_text)
+        denominator = query_length + cand_length
+        length_bound = 2.0 * min(query_length, cand_length) / denominator
+        if length_bound < min_sequence_ratio or length_bound <= best_score:
+            continue
+        # Very long passages keep the existing matcher rather than building
+        # arbitrarily wide per-character bitsets.
+        if query_length <= 4096:
+            if query_positions is None:
+                query_positions = {}
+                for offset, char in enumerate(query_norm_text):
+                    query_positions[char] = query_positions.get(char, 0) | (1 << offset)
+            subsequence_bound = 2.0 * _lcs_length(query_positions, cand_text) / denominator
+            if subsequence_bound < min_sequence_ratio or subsequence_bound <= best_score:
+                continue
         seq_score = sequence_ratio(query_norm_text, cand_text)
         # نقبل SequenceMatcher إذا تجاوز الحد الأدنى للنسخ شبه الحرفي (افتراضياً 60%)
         if seq_score >= min_sequence_ratio and seq_score > best_score:
             best_score = seq_score
             best_idx = idx
             best_match_type = 'DIRECT COPY' if seq_score >= 0.95 else 'NEAR COPY'
+            if best_score == 1.0:
+                break
 
     if best_score >= threshold and best_idx != -1:
         return best_idx, best_score, best_match_type

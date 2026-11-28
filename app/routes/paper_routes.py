@@ -14,7 +14,6 @@ from flask import Blueprint, request, jsonify
 import config
 from app.repositories import document_repo, report_repo
 from app.services.paper_service import import_reference_paper
-from plagiarism_detector.reporting.report_builder import invalidate_pipeline_index, build_pipeline_index
 
 from app.security.permissions import Permission
 from app.security.authorization import require_permission, require_any_permission
@@ -32,6 +31,9 @@ def get_stats():
     recent_reports = [
         {
             'id': r['id'],
+            'scan_job_id': r.get('scan_job_id', ''),
+            'research_id': r.get('research_id'),
+            'has_report': r.get('has_report', bool(r.get('id'))),
             'reference_number': r.get('reference_number', ''),
             'title': r['title'],
             'author': r.get('author', 'غير محدد'),
@@ -376,6 +378,8 @@ def update_paper(paper_id):
 def clear_db():
     """حذف كافة المراجع والبيانات (صلاحية system.maintenance)."""
     document_repo.clear_all_documents()
+    from plagiarism_detector.reporting.report_builder import invalidate_pipeline_index, build_pipeline_index
+
     invalidate_pipeline_index()
     build_pipeline_index()
     return jsonify({'success': True, 'message': 'تم تفريغ كافة المراجع بنجاح'})

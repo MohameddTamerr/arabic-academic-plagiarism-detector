@@ -35,7 +35,9 @@ def create_research(
     batch_id: Optional[str] = None,
     reference_number: Optional[str] = None,
     scan_status: str = 'queued',
-    review_status: str = 'pending_review'
+    review_status: str = 'pending_review',
+    department: Optional[str] = None,
+    publication_year: Optional[int] = None,
 ) -> int:
     """إنشاء كيان رسالة/بحث جديد وتعيين رقم مرجعي وحالتي الفحص والتحكيم. يُعيد research_id."""
     from app.services import reference_service
@@ -48,6 +50,8 @@ def create_research(
             title=title,
             author=author,
             specialization=specialization,
+            department=department,
+            publication_year=publication_year,
             degree_type=degree_type,
             created_by=created_by,
             batch_id=batch_id,
@@ -139,6 +143,8 @@ def get_research(research_id: int) -> Optional[dict]:
             'title': res.title,
             'author': res.author,
             'specialization': res.specialization,
+            'department': res.department,
+            'publication_year': res.publication_year,
             'degree_type': res.degree_type,
             'created_by': res.created_by,
             'created_at': res.created_at.isoformat() if res.created_at else '',
@@ -402,6 +408,8 @@ def get_batch(batch_id: str) -> Optional[dict]:
                 'research_reference_number': research.reference_number if (research and research.reference_number) else '',
                 'research_title': res_title,
                 'research_author': res_author,
+                'department': research.department if research else None,
+                'publication_year': research.publication_year if research else None,
                 'scan_job_id': item.scan_job_id,
                 'report_id': item.report_id,
                 'item_order': item.item_order,

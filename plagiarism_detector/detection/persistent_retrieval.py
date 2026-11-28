@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+from plagiarism_detector.scan_timing import timed
 from plagiarism_detector.detection.retrieval_index import (
     INDEX_SCHEMA_VERSION,
     LocalDiskRetrievalIndex,
@@ -152,6 +153,7 @@ def load_or_reconcile_index(
     }
 
 
+@timed('persistent_bm25', count='candidates')
 def map_persistent_candidates(
     index: LocalDiskRetrievalIndex,
     query_text: str,

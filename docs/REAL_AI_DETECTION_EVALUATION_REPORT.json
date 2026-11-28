@@ -10,9 +10,9 @@
   },
   "models_evaluated": {
     "TF-IDF + LinearSVC": {
-      "validation_time_sec": 0.008,
-      "test_time_sec": 0.011,
-      "ms_per_paragraph": 0.36,
+      "validation_time_sec": 0.009,
+      "test_time_sec": 0.013,
+      "ms_per_paragraph": 0.43,
       "default_threshold_0_50": {
         "confusion_matrix": {
           "tn": 14,
@@ -210,9 +210,9 @@
       }
     },
     "TF-IDF + LogisticRegression": {
-      "validation_time_sec": 0.008,
-      "test_time_sec": 0.011,
-      "ms_per_paragraph": 0.38,
+      "validation_time_sec": 0.014,
+      "test_time_sec": 0.018,
+      "ms_per_paragraph": 0.61,
       "default_threshold_0_50": {
         "confusion_matrix": {
           "tn": 13,
@@ -410,9 +410,9 @@
       }
     },
     "Nawaf AraBERT (FP32)": {
-      "validation_time_sec": 11.202,
-      "test_time_sec": 3.13,
-      "ms_per_paragraph": 104.33,
+      "validation_time_sec": 48.238,
+      "test_time_sec": 2.89,
+      "ms_per_paragraph": 96.35,
       "default_threshold_0_50": {
         "confusion_matrix": {
           "tn": 15,
@@ -610,9 +610,9 @@
       }
     },
     "Nawaf AraBERT (INT8 JIT)": {
-      "validation_time_sec": 1.791,
-      "test_time_sec": 1.446,
-      "ms_per_paragraph": 48.19,
+      "validation_time_sec": 2.251,
+      "test_time_sec": 1.788,
+      "ms_per_paragraph": 59.59,
       "default_threshold_0_50": {
         "confusion_matrix": {
           "tn": 15,
@@ -810,9 +810,9 @@
       }
     },
     "Sabaridsnfuji AraBERT (FP32)": {
-      "validation_time_sec": 2.29,
-      "test_time_sec": 3.014,
-      "ms_per_paragraph": 100.45,
+      "validation_time_sec": 2.717,
+      "test_time_sec": 3.7,
+      "ms_per_paragraph": 123.34,
       "default_threshold_0_50": {
         "confusion_matrix": {
           "tn": 15,

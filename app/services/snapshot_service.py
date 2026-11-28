@@ -9,6 +9,7 @@
 import json
 import hashlib
 import logging
+from plagiarism_detector.scan_timing import timed
 from datetime import datetime
 from typing import Optional, Tuple
 
@@ -40,6 +41,7 @@ def get_current_reference_corpus_info() -> Tuple[str, str]:
 
 
 
+@timed('snapshot_persistence')
 def create_report_snapshot(
     report_id: str,
     research_id: Optional[int],

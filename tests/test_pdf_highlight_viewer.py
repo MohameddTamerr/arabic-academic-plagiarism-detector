@@ -205,7 +205,7 @@ def test_docx_preview_is_converted_once_and_reused(tmp_path, monkeypatch):
         destination.parent.mkdir(parents=True, exist_ok=True)
         _make_text_pdf(destination)
 
-    monkeypatch.setattr(document_preview_service, "_convert_with_word", fake_word_conversion)
+    monkeypatch.setattr(document_preview_service, "_convert_isolated", fake_word_conversion)
 
     first = document_preview_service.ensure_pdf_preview(source)
     second = document_preview_service.ensure_pdf_preview(source)
@@ -217,6 +217,8 @@ def test_docx_preview_is_converted_once_and_reused(tmp_path, monkeypatch):
 
 
 def test_docx_preview_falls_back_to_libreoffice(tmp_path, monkeypatch):
+    # Test the helper's converter selection independently of process transport.
+    monkeypatch.setattr(document_preview_service, '_convert_isolated', document_preview_service._convert_local)
     source = tmp_path / "research.docx"
     source.write_bytes(b"PK\x03\x04-test-docx")
     cache_dir = tmp_path / "previews"
@@ -318,10 +320,11 @@ def test_inline_pdf_viewer_retries_and_cancels_stale_page_requests():
 
     assert 'id="inline-pdf-page-state"' in template
     assert 'id="inline-pdf-page-retry"' in template
-    assert 'inlinePdfLoadController.abort()' in viewer_js
-    assert "cache: attempt === 0 ? 'default' : 'reload'" in viewer_js
-    assert 'attempt < 2' in viewer_js
-    assert 'تعذر عرض الصفحة بعد 3 محاولات' in viewer_js
+    assert 'cancelPdfImage(image)' in viewer_js
+    assert 'new AbortController()' in viewer_js
+    assert 'if (attempt === 2) throw error' in viewer_js
+    assert "setInlinePdfPageState('error'" in viewer_js
+    assert 'pdfCacheBytes > maxPdfCacheBytes' in viewer_js
 
 
 def test_arabic_presentation_forms_and_ligatures_highlighted(tmp_path, monkeypatch):

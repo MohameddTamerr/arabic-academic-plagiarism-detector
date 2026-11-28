@@ -24,7 +24,7 @@ import urllib.parse
 import subprocess
 from pathlib import Path
 
-EXE_PATH = Path(r"C:\FinalUserTest\Arabic-Plagiarism-System.exe")
+EXE_PATH = Path(os.environ.get('PHASE1_TEST_EXE', r"C:\FinalUserTest\Arabic-Plagiarism-System.exe"))
 if not EXE_PATH.exists():
     candidate_fresh = Path(__file__).resolve().parent.parent / "dist" / "fresh_acceptance_rc3" / "Arabic-Plagiarism-System.exe"
     if candidate_fresh.exists():
@@ -62,21 +62,25 @@ def test_single_exe_pe_subsystem_is_windows_gui():
     assert subsystem == 2, f"Expected IMAGE_SUBSYSTEM_WINDOWS_GUI (2), got {subsystem}"
 
 
-def test_single_exe_e2e_server_and_recovery_flow():
+def test_single_exe_e2e_server_and_recovery_flow(tmp_path):
     """Launches compiled EXE, verifies Waitress WSGI, and performs offline account recovery via HTTP."""
     assert EXE_PATH.exists(), f"EXE not found at {EXE_PATH}"
 
-    # Kill any existing processes
-    subprocess.run(["taskkill", "/F", "/IM", "Arabic-Plagiarism-System.exe"], capture_output=True)
-    time.sleep(1)
-
     test_env = os.environ.copy()
-    test_env["PORT"] = "5000"
-    test_env["PORTABLE_MODE"] = "1"
+    # Never bind a fixed port or touch an existing user's installation.
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    for name in ('TESTING', 'APPDATA_OVERRIDE', 'DATABASE_URL', 'DATABASE_DIR', 'CONFIG_DIR',
+                 'STORAGE_ROOT', 'TEMP_UPLOAD_DIR', 'BACKUP_DIR', 'LOGS_DIR', 'PORTABLE_MODE'):
+        test_env.pop(name, None)
+    test_env.update(PORT=str(port), HOST='127.0.0.1', ARABIC_APP_DATA_DIR=str(tmp_path / 'data'),
+                    SINGLE_EXE_WORKERS='1', SCAN_EXECUTOR_WORKERS='1', HF_HUB_OFFLINE='1')
+    base = f'http://127.0.0.1:{port}'
 
     # Launch EXE in background
     proc = subprocess.Popen(
-        [str(EXE_PATH)],
+        [str(EXE_PATH), '--headless', f'--port={port}'],
         env=test_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -89,7 +93,7 @@ def test_single_exe_e2e_server_and_recovery_flow():
         # Wait for /api/system/ping -> 200
         while time.time() - start_time < 120:
             try:
-                req = urllib.request.Request("http://127.0.0.1:5000/api/system/ping")
+                req = urllib.request.Request(base + "/api/system/ping")
                 with urllib.request.urlopen(req, timeout=2) as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode("utf-8"))
@@ -102,7 +106,7 @@ def test_single_exe_e2e_server_and_recovery_flow():
         assert server_ready, "Frozen executable failed to start within 120 seconds"
 
         # Verify /api/system/ping is 200 OK
-        req_ping = urllib.request.Request("http://127.0.0.1:5000/api/system/ping")
+        req_ping = urllib.request.Request(base + "/api/system/ping")
         with urllib.request.urlopen(req_ping, timeout=5) as resp:
             assert resp.status == 200
             ping_data = json.loads(resp.read().decode("utf-8"))
@@ -111,7 +115,7 @@ def test_single_exe_e2e_server_and_recovery_flow():
         # Test recovery routes via HTTP against the frozen server
         # 1. Decode invalid QR test (public offline endpoint)
         req_bad_qr = urllib.request.Request(
-            "http://127.0.0.1:5000/api/recovery/decode_qr",
+            base + "/api/recovery/decode_qr",
             data=json.dumps({"image_base64": "invalid_base64"}).encode("utf-8"),
             headers={"Content-Type": "application/json"}
         )
@@ -125,7 +129,7 @@ def test_single_exe_e2e_server_and_recovery_flow():
 
         # 2. Verify and authorize endpoint check (public offline endpoint)
         req_verify = urllib.request.Request(
-            "http://127.0.0.1:5000/api/recovery/verify_and_authorize",
+            base + "/api/recovery/verify_and_authorize",
             data=json.dumps({
                 "username": "non_existent_recovery_user_xyz",
                 "manual_code": "01234567-89ABCDEF-01234567-89ABCDEF",
@@ -142,10 +146,17 @@ def test_single_exe_e2e_server_and_recovery_flow():
             assert err_data.get("success") is False
 
     finally:
-        # Terminate frozen executable
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except Exception:
-            proc.kill()
-        subprocess.run(["taskkill", "/F", "/IM", "Arabic-Plagiarism-System.exe"], capture_output=True)
+        # Only this test's process tree may be stopped (never image-wide taskkill).
+        import psutil
+        if proc.poll() is None:
+            children = psutil.Process(proc.pid).children(recursive=True)
+            for child in reversed(children):
+                try:
+                    child.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+            proc.terminate()
+            _, alive = psutil.wait_procs(children, timeout=10)
+            for child in alive:
+                child.kill()
+            proc.communicate(timeout=10)

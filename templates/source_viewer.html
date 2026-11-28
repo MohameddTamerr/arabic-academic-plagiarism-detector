@@ -3,11 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>شاهد المصدر - {{ source_title }}</title>
+    <title>RAASID | راصد — شاهد المصدر - {{ source_title }}</title>
     <style>
         :root { --navy:#102f63; --blue:#1d4ed8; --surface:#f3f6fa; --muted:#64748b; }
         * { box-sizing:border-box; }
-        body { margin:0; background:var(--surface); color:#0f172a; font-family:Cairo,"Segoe UI",Arial,sans-serif; }
+        body { margin:0; background:var(--surface); color:#0f172a; font-family:'Segoe UI', Tahoma, Arial, 'Traditional Arabic', sans-serif; }
         .toolbar { position:sticky; top:0; z-index:20; display:flex; align-items:center; justify-content:space-between; gap:16px; padding:12px 20px; color:#fff; background:var(--navy); box-shadow:0 2px 8px #0f172a33; }
         .toolbar h1 { margin:0; font-size:16px; }
         .toolbar-meta { display:flex; align-items:center; gap:10px; color:#dbeafe; font-size:13px; }
@@ -33,7 +33,7 @@
         <strong>المقطع الذي استند إليه التطابق:</strong>
         <div class="source-passage" id="source-passage" dir="auto"></div>
     </section>
-    <div class="status" id="viewer-status">جاري فتح المصدر وتحديد موضع الشاهد...</div>
+    <div class="status" id="viewer-status">جارٍ فتح المصدر وتحديد موضع الشاهد...</div>
     <main class="viewer-shell">
         <div class="page-stage">
             <img id="source-page-image" alt="صفحة المصدر">
@@ -53,7 +53,7 @@
 
         async function loadSourceEvidence() {
             try {
-                const infoResponse = await fetch(`/api/pdf/${encodeURIComponent(sourceKind)}/${encodeURIComponent(sourceId)}/info`);
+                const infoResponse = await fetch(`/api/pdf/${encodeURIComponent(sourceKind)}/${encodeURIComponent(sourceId)}/info?count_only=1`);
                 const info = await infoResponse.json();
                 if (!infoResponse.ok) throw new Error(info.error || 'تعذر فتح المصدر');
                 const page = Math.max(1, Math.min(Number(requestedPage) || 1, info.page_count));

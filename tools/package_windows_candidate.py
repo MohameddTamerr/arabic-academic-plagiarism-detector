@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+from packaging.requirements import Requirement
 
 from tools.stage8l_freeze_candidate import freeze
 from tools.verify_release_provenance import sha256_file, verify
@@ -23,13 +24,33 @@ def write_json(path, data):
         stream.write('\n')
 
 
-def package(output):
+def package(output, dependency_site=None):
     if sys.platform != 'win32' or platform.machine().upper() != 'AMD64' or sys.version_info[:2] != (3, 13):
         raise ValueError('Use the Windows AMD64 CPython 3.13 build environment matching vendor DLLs.')
+    if dependency_site is None or sys.prefix == sys.base_prefix:
+        raise ValueError('Use an isolated venv and --dependency-site pointing to its verified site-packages.')
+    if Path(dependency_site).resolve() != (Path(sys.prefix) / 'Lib/site-packages').resolve():
+        raise ValueError('Dependency snapshot must use the same venv that passes pip check and runs the compiler.')
+    environment_config = (Path(sys.prefix) / 'pyvenv.cfg').read_text(encoding='utf-8').lower()
+    if 'include-system-site-packages = false' not in environment_config:
+        raise ValueError('Release venv must not inherit shared system packages.')
+    lockfile = Path(__file__).resolve().parents[1] / 'requirements-phase1.lock.txt'
+    pinned_versions = {}
+    for line in lockfile.read_text(encoding='utf-8').splitlines():
+        if not line.strip() or line.startswith('#'):
+            continue
+        requirement = Requirement(line.split(' --hash=', 1)[0])
+        installed = version(requirement.name)
+        if installed not in requirement.specifier:
+            raise ValueError(f'Build dependency differs from the reviewed lock: {requirement.name}')
+        pinned_versions[requirement.name] = installed
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     source = output / 'source'
-    snapshot = freeze(source)
+    if dependency_site:
+        # Metadata check is a build gate, never just a logged recommendation.
+        subprocess.run([sys.executable, '-m', 'pip', 'check'], check=True)
+    snapshot = freeze(source, dependency_site=dependency_site)
     source_manifest = source / 'STAGE8L_SOURCE_MANIFEST.json'
     metadata_dir = output / 'metadata'
     metadata_dir.mkdir()
@@ -56,6 +77,8 @@ def package(output):
         'ai_validation_status': 'no_validated_model',
         'git_head': snapshot['git_head'],
         'source_manifest_sha256': sha256_file(source_manifest),
+        'dependency_lock_sha256': sha256_file(lockfile),
+        'locked_dependencies': pinned_versions,
         'build_environment': {'platform': platform.platform(), 'python': platform.python_version(),
                               **core_versions},
         'critical_file_hashes_sha256': critical_hashes,
@@ -87,4 +110,6 @@ def package(output):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='New directory for the build and verification files')
-    package(parser.parse_args().output)
+    parser.add_argument('--dependency-site', type=Path, help='Verified isolated environment site-packages')
+    options = parser.parse_args()
+    package(options.output, dependency_site=options.dependency_site)

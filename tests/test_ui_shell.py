@@ -213,7 +213,7 @@ def test_report_primary_accept_action_is_preliminary(template_content):
     assert 'id="btn-accept-preliminary" onclick="acceptInitialPaper()"' in template_content
     assert '<span>قبول مبدئي</span>' in template_content
     assert "const btnAccept = document.getElementById('btn-accept-preliminary');" in template_content
-    assert "showToast('تم القبول المبدئي للبحث بنجاح" in template_content
+    assert "submitReviewDecision(targetId, 'initial_accept'" in template_content
     assert "switchView('preliminary');" in template_content
     assert 'id="btn-accept-initial" onclick="acceptFinalPaper()"' not in template_content
 
@@ -259,8 +259,8 @@ def test_new_scan_replaces_stale_report_workspace(template_content):
     assert 'function prepareReportWorkspaceForNewScan(message)' in template_content
     assert "detailPanel.classList.toggle('report-workspace-loading', visible)" in template_content
     assert "prepareReportWorkspaceForNewScan('جاري فحص الرسالة وتجهيز نتيجتها...')" in template_content
-    assert "prepareReportWorkspaceForNewScan('تم استلام الملف — جاري بدء الفحص...')" in template_content
-    assert "prepareReportWorkspaceForNewScan('جاري إعادة فحص البحث — 0%')" in template_content
+    assert "prepareReportWorkspaceForNewScan('اكتمل رفع الملفات. جارٍ تجهيزها للفحص…')" in template_content
+    assert "prepareReportWorkspaceForNewScan('جارٍ تجهيز البحث لإعادة الفحص…')" in template_content
 
 
 def test_opening_completed_report_cannot_be_overridden_by_stale_batch_progress(template_content):

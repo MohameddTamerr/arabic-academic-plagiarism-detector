@@ -126,7 +126,7 @@ def test_analyze_document_ai_research_workflow(monkeypatch):
     assert para0['page_number'] == 1
     assert para0['word_count'] == len(p1.split())
     assert 0 <= para0['ai_probability'] <= 1
-    assert para0['classification'] in ('AI_GENERATED', 'HUMAN', 'UNCERTAIN')
+    assert para0['classification'] in ('AI_GENERATED', 'HUMAN', 'UNCERTAIN', 'NO_ELEVATED_AI_SIGNAL', 'REQUIRES_HUMAN_REVIEW', 'ELEVATED_AI_SIGNAL')
 
     para1 = result['paragraphs'][1]
     assert para1['page_number'] == 2
@@ -138,40 +138,29 @@ def test_analyze_document_ai_research_workflow(monkeypatch):
     assert empty_res['status'] == 'unavailable'
 
 
-def test_research_mode_end_to_end_via_report_and_api(monkeypatch):
-    """Verify end-to-end integration of AI research mode through reporting and API endpoints."""
+def test_production_research_flags_and_legacy_reports_stay_fail_closed(monkeypatch):
     from app import create_app
     from app.repositories import report_repo
-    from plagiarism_detector.ai_detection.analysis import public_ai_analysis
-    from plagiarism_detector.reporting.report_builder import analyze_academic_document
-
-    sample_text = "تعتبر حماية الآثار والتحف القديمة من أهم الواجبات القانونية التي تقع على عاتق الدولة للحفاظ على التراث الثقافي والتاريخي للأمة."
-
-    # 1. Pipeline execution with research mode
+    from plagiarism_detector.ai_detection import analysis
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Production must not load an unvalidated classifier')
+    monkeypatch.setattr(analysis, 'get_research_adapter', forbidden)
     report = analyze_academic_document(
-        sample_text,
-        settings_override={'enable_ai_research_mode': True, 'enable_semantic_model': False}
-    )
-    assert report['ai_analysis']['status'] == 'completed'
-    assert report['ai_analysis']['mode'] == 'research_experimental'
-    assert report['overall_pct'] is not None
-
-    # 2. public_ai_analysis preserves completed status
-    public_payload = public_ai_analysis(report['ai_analysis'])
-    assert public_payload['status'] == 'completed'
-    assert public_payload['estimated_ai_percentage'] == report['ai_analysis']['estimated_ai_percentage']
-
-    # 3. Persistence and API retrieval
-    report_id = 'research-ai-e2e-test'
-    report_repo.save_report(report_id, 'Research AI Test', 0, 0, 0, report)
+        'تعتبر حماية الآثار والتحف القديمة من أهم الواجبات القانونية لحماية التراث الثقافي.',
+        settings_override={'enable_ai_research_mode': True, 'enable_semantic_model': False})
+    assert report['plagiarism_analysis']['status'] == 'completed'
+    assert report['ai_analysis']['validation_status'] == 'no_validated_model'
+    assert report['ai_analysis']['estimated_ai_percentage'] is None
+    legacy = {'status': 'completed', 'mode': 'research_experimental',
+              'validation_status': 'preliminary_academic_validation', 'estimated_ai_percentage': 99}
+    report['ai_analysis'] = legacy
+    report_repo.save_report('research-ai-e2e-test', 'Research AI Test', 0, 0, 0, report)
     app = create_app()
     app.config['TESTING'] = True
     with app.test_client() as client:
-        response = client.get(f'/api/reports/{report_id}')
-        assert response.status_code == 200
-        fetched = response.get_json()
-        assert fetched['ai_analysis']['status'] == 'completed'
-        assert fetched['ai_analysis']['mode'] == 'research_experimental'
-        assert fetched['ai_analysis']['estimated_ai_percentage'] is not None
-
-
+        for path in ('/api/reports/research-ai-e2e-test', '/api/reports/research-ai-e2e-test/summary'):
+            response = client.get(path)
+            assert response.status_code == 200
+            assert response.json['ai_analysis']['validation_status'] == 'no_validated_model'
+            assert response.json['ai_analysis']['estimated_ai_percentage'] is None
+    assert report_repo.get_report('research-ai-e2e-test')['ai_analysis'] == legacy

@@ -86,6 +86,7 @@ class AppController:
         self.server_thread: Optional[threading.Thread] = None
         self.waitress_server = None
         self.is_running = False
+        self.startup_timings = {}
         self.is_stopping = False
         self.shutdown_status = 'not_started'
         self.shutdown_detail = ''
@@ -218,7 +219,9 @@ class AppController:
     def start_waitress_server(self) -> None:
         """تشغيل خادم الإنتاج Waitress بشكل إلزامي."""
         # تهيئة تطبيق Flask
-        flask_app = create_app()
+        started = time.perf_counter()
+        flask_app = create_app(database_initialized=True)
+        self.startup_timings['flask_initialization_seconds'] = round(time.perf_counter() - started, 4)
         original_app = flask_app.wsgi_app
         def draining_app(environ, start_response):
             with self._requests:
@@ -305,6 +308,7 @@ class AppController:
             or any(p.poll() is None for p in self.worker_processes)
         )):
             raise RuntimeError('Previous shutdown is still draining')
+        self.startup_timings = {}
         self.ensure_directories_and_permissions()
         self.is_stopping = False
         self._worker_stop_file.unlink(missing_ok=True)
@@ -318,7 +322,9 @@ class AppController:
             f.write(json.dumps({"pid": os.getpid(), "started_at": datetime.now(timezone.utc).isoformat()}))
 
         # تهيئة قاعدة البيانات
+        started = time.perf_counter()
         self.init_sqlite_database()
+        self.startup_timings['database_connection_and_migrations_seconds'] = round(time.perf_counter() - started, 4)
 
         # بدء العمال
         self.start_workers()

@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 def get_current_settings() -> dict:
     """استرجاع الإعدادات المحفوظة أو الإعدادات الافتراضية."""
+    from plagiarism_detector.citations.academic_sections import DEFAULT_EXCLUSIONS
+
     settings = dict(config.DEFAULT_SETTINGS)
     settings_file: Path = config.SETTINGS_FILE
 
@@ -35,6 +37,11 @@ def get_current_settings() -> dict:
     settings['semantic_model_identifier'] = config.SEMANTIC_MODEL_IDENTIFIER
     settings['semantic_model_version'] = config.SEMANTIC_MODEL_VERSION
 
+    saved_exclusions = settings.get('academic_exclusions')
+    settings['academic_exclusions'] = {
+        key: saved_exclusions.get(key, default) if isinstance(saved_exclusions, dict) else default
+        for key, default in DEFAULT_EXCLUSIONS.items()
+    }
     return settings
 
 
@@ -97,8 +104,17 @@ def save_settings(new_settings: dict) -> tuple[bool, str]:
 
         if 'ai_research_model' in new_settings:
             val = str(new_settings['ai_research_model']).strip()
-            if val in ('nawaf_int8', 'sabari_fp32'):
+            if val in ('nawaf_int8', 'sabari_fp32', 'hybrid_ensemble', 'debiased_tfidf', 'tfidf_calibrated'):
                 current['ai_research_model'] = val
+
+        if 'academic_exclusions' in new_settings:
+            exclusions = new_settings['academic_exclusions']
+            if not isinstance(exclusions, dict) or any(
+                key not in current['academic_exclusions'] or type(value) is not bool
+                for key, value in exclusions.items()
+            ):
+                return False, 'إعدادات استبعاد الأقسام غير صالحة'
+            current['academic_exclusions'].update(exclusions)
 
         if 'enable_ocr' in new_settings:
             current['enable_ocr'] = bool(new_settings['enable_ocr'])

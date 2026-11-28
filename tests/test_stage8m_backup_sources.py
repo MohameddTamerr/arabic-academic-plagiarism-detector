@@ -62,7 +62,7 @@ def test_backup_restore_reopens_both_documents_in_separate_storage(isolated_sour
             pdf.save(destination)
 
     # Exercise restored originals and the cache/preview path independently of Word COM.
-    m.setattr(document_preview_service, '_convert_with_word', convert_fixture)
+    m.setattr(document_preview_service, '_convert_isolated', convert_fixture)
     app=create_app();app.config['TESTING']=True
     ids=[];hashes={};original_paths={};fixture_data={}
     with app.test_client() as client:

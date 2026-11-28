@@ -259,6 +259,10 @@ def test_thesis_provenance_and_attribution(app_client, temp_sample_files):
                 )
 
             unique_task_id = f"task_prov_{uuid.uuid4().hex[:8]}"
+            # Direct pipeline execution now requires the same persisted job as the API.
+            from app.services import job_queue_service
+            report_repo.create_scan_job(job_id=unique_task_id, filename='thesis', title='بحث العزو', author='باحث')
+            job_queue_service.enqueue_job('thesis_scan', custom_job_id=unique_task_id, max_attempts=1)
             _execute_thesis_pipeline(
                 task_id=unique_task_id,
                 research_id=research_id,
@@ -301,6 +305,8 @@ def test_batch_three_independent_researches(app_client, temp_sample_files):
             'files[]': [(f1, 'بحث_أحمد.pdf'), (f2, 'بحث_محمد.pdf'), (f3, 'بحث_سارة.txt')],
             'titles[]': ['بحث أحمد في الجريمة', 'بحث محمد في القانون', 'بحث سارة في التحقيق'],
             'authors[]': ['أحمد محمود', 'محمد علي', 'سارة حسن'],
+            'publication_years[]': ['٢٠٢٤', '2022', ''],
+            'departments[]': ['القانون العام', 'العلوم الجنائية', ''],
             'created_by': 'موظف_الفحص',
             'label': 'دفعة أبحاث شهر سبتمبر'
         }
@@ -318,6 +324,9 @@ def test_batch_three_independent_researches(app_client, temp_sample_files):
     assert batch['items'][0]['research_title'] == 'بحث أحمد في الجريمة'
     assert batch['items'][1]['research_title'] == 'بحث محمد في القانون'
     assert batch['items'][2]['research_title'] == 'بحث سارة في التحقيق'
+    assert [item['research_author'] for item in batch['items']] == ['أحمد محمود', 'محمد علي', 'سارة حسن']
+    assert [item['publication_year'] for item in batch['items']] == [2024, 2022, None]
+    assert [item['department'] for item in batch['items']] == ['القانون العام', 'العلوم الجنائية', None]
 
 
 # ─── 7. One batch item fails while others complete ────────────────────────────
@@ -433,9 +442,10 @@ def test_batch_pipeline_reuses_precreated_research(monkeypatch):
         count_before = session.query(Research).count()
 
     monkeypatch.setattr(report_repo, 'create_scan_job', lambda **kwargs: None)
-    monkeypatch.setattr(scan_service.job_queue_service, 'enqueue_job', lambda **kwargs: None)
+    monkeypatch.setattr(scan_service.job_queue_service, 'enqueue_job', lambda **kwargs: ('test-job', None))
 
-    def fake_pipeline(task_id, file_path, title, author, raw_text, file_name):
+    def fake_pipeline(task_id, file_path, title, author, raw_text, file_name, ocr_mode, enable_ai_research, *, research_id):
+        assert research_id == expected_research_id
         linked = batch_repo.get_research(research_id)
         assert linked['scan_job_id'] == task_id
         scan_service._ACTIVE_SCANS[task_id].update({
@@ -444,6 +454,7 @@ def test_batch_pipeline_reuses_precreated_research(monkeypatch):
             'result': {'id': f'rep-{marker}', 'overall_pct': 100.0}
         })
 
+    expected_research_id = research_id
     monkeypatch.setattr(scan_service, '_execute_scan_pipeline', fake_pipeline)
 
     scan_service._execute_batch_item(

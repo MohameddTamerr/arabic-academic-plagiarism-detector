@@ -5,6 +5,7 @@
 - إدارة طابور الفحص الأولي للمدير، والقبول المبدئي، والرفض، والقبول النهائي.
 """
 
+import logging
 import os
 from flask import Blueprint, request, jsonify, Response, render_template
 from werkzeug.utils import secure_filename
@@ -17,10 +18,11 @@ from plagiarism_detector.extraction.page_extractor import extract_text
 from plagiarism_detector.preprocessing.cheating_detector import clean_cheating_text
 from plagiarism_detector.reporting.html_exporter import export_report_to_html
 from plagiarism_detector.ai_detection.analysis import public_ai_analysis
-from app.security.permissions import Permission
-from app.security.authorization import require_permission, get_authenticated_user, can_view_report, has_permission
+from app.security.permissions import Permission, Role
+from app.security.authorization import require_permission, get_authenticated_user, can_view_report, has_permission, require_authenticated
 from app.errors.error_codes import ErrorCode
 
+logger = logging.getLogger(__name__)
 report_bp = Blueprint('report_bp', __name__)
 
 
@@ -80,7 +82,176 @@ def get_report_route(report_id):
 
     report['ai_analysis'] = public_ai_analysis(report.get('ai_analysis'))
     report.setdefault('plagiarism_analysis', {'status': report.get('scan_status') or 'completed'})
-    return jsonify(report)
+    from app.routes.scan_routes import restrict_experimental_result
+    return jsonify(restrict_experimental_result(report, actor))
+
+@report_bp.route('/api/reports/<report_id>/ai_research', methods=['GET', 'POST'])
+@require_authenticated()
+def get_report_ai_research_route(report_id):
+    """استرجاع نتائج الفحص الاستكشافي للذكاء الاصطناعي (AI Research Mode) للمستخدمين المصرح لهم فقط."""
+    actor = get_authenticated_user()
+    role = (actor.get('role') or '').lower() if actor else ''
+    from app.routes.scan_routes import can_view_experimental_analysis
+    if not can_view_experimental_analysis(actor):
+        audit_service.record_event(
+            action="report.ai_research_denied",
+            category="security",
+            object_type="report",
+            object_id=report_id,
+            report_id=report_id,
+            success=False,
+            metadata={'user': (actor or {}).get('username', 'anonymous'), 'role': role, 'reason': 'unauthorized_role'}
+        )
+        return jsonify({
+            'error': 'غير مصرح: نمط أبحاث كشف التوليد الآلي متاح حصرياً للباحثين والمشرفين المعتمدين',
+            'code': ErrorCode.AUTH_FORBIDDEN
+        }), 403
+
+    report = report_repo.get_report(report_id)
+    if not report:
+        return jsonify({'error': 'التقرير غير موجود'}), 404
+
+    if not can_view_report(actor, report):
+        return jsonify({
+            'error': 'غير مصرح: لا تملك صلاحية الوصول إلى هذا التقرير',
+            'code': ErrorCode.AUTH_FORBIDDEN
+        }), 403
+
+    ai_result = report.get('experimental_ai_analysis')
+    if request.method == 'POST':
+        from app.routes.scan_routes import ai_activation_error, is_ai_research_authorized
+        if not is_ai_research_authorized(actor, True):
+            return ai_activation_error()
+        from app.services.settings_service import get_current_settings
+        from app.services.scan_service import run_experimental_analysis
+        # An explicit standalone diagnostic leaves the issued report immutable.
+        grouped = {}
+        for segment in report.get('segments', []):
+            key = (segment.get('file_index'), segment.get('page_number'))
+            if segment.get('text'):
+                grouped.setdefault(key, []).append(segment['text'])
+        pages = [{'file_index': part, 'page_number': page, 'text': '\n\n'.join(text)}
+                 for (part, page), text in grouped.items()]
+        raw_text = report.get('raw_text') or '\n\n'.join(p['text'] for p in pages)
+        if not raw_text.strip():
+            return jsonify(error='لا يوجد نص محفوظ لإعادة التحليل'), 422
+        ai_result = run_experimental_analysis(raw_text, pages, get_current_settings(), True)
+    elif not ai_result:
+        return jsonify(report_id=report_id, status='unavailable', reason='not_requested', ai_analysis=None)
+
+    audit_service.record_event(
+        action="report.ai_research_accessed",
+        category="ai_research",
+        object_type="report",
+        object_id=report_id,
+        report_id=report_id,
+        research_id=report.get('research_id'),
+        research_reference_number=report.get('reference_number', ''),
+        success=True,
+        metadata={'user': actor.get('username'), 'role': role, 'model': ai_result.get('model')}
+    )
+
+    return jsonify({
+        'report_id': report_id,
+        'title': report.get('title', ''),
+        'status': ai_result['status'],
+        'mode': 'research_experimental',
+        'disclaimer': 'EXPERIMENTAL RESEARCH ONLY - NOT FOR DISCIPLINARY SANCTIONS',
+        'disclaimer_ar': 'نتائج بحثية استكشافية فقط - لا تستخدم في الإدانة الأكاديمية أو الإجراءات التأديبية',
+        'plagiarism_independent_status': report.get('scan_status') or 'completed',
+        'plagiarism_overall_pct': report.get('overall_pct', 0.0),
+        'polishing_advisory': 'Language polishing and grammar editing do not constitute machine generation and must not be treated as academic misconduct.',
+        'polishing_advisory_ar': 'التحسين اللغوي والتدقيق النحوي لا يعتبران توليداً آلياً ولا يجوز اعتبارهما مخالفة أكاديمية.',
+        'no_misconduct_assertion': 'Automated scores cannot be used as proof of academic misconduct.',
+        'tier_policy': {
+            'no_elevated_signal_threshold': 0.70,
+            'requires_review_range': [0.70, 0.8025],
+            'elevated_ai_threshold': 0.8025,
+            'policy_explanation': 'Scores below 0.70 show no elevated AI signal. Scores between 0.70 and 0.8025 require human review for language assistance. Scores at or above 0.8025 indicate elevated AI-like writing signals requiring human review.',
+            'policy_explanation_ar': 'الدرجات دون 0.70 لا تظهر مؤشرات كافية، الدرجات بين 0.70 و 0.8025 تتطلب مراجعة بشرية لاحتمالية مساعدة لغوية، والدرجات عند 0.8025 فأكثر تشير إلى صياغة آلية مرتفعة تتطلب فحصاً بشرياً.',
+        },
+        'ai_analysis': ai_result
+    }), 200
+
+
+@report_bp.route('/api/reports/<report_id>/academic_section', methods=['POST'])
+@require_permission(Permission.REVIEW_PRELIMINARY)
+def review_academic_section(report_id):
+    actor = get_authenticated_user()
+    report = report_repo.get_report(report_id)
+    if not report:
+        return jsonify(error='التقرير غير موجود'), 404
+    if not can_view_report(actor, report):
+        return jsonify(error='غير مصرح بالوصول إلى هذا التقرير'), 403
+
+    data = request.get_json(silent=True) or {}
+    page = data.get('page_number')
+    part = data.get('file_index', 0)
+    action = data.get('action')
+    if type(page) is not int or page < 1 or type(part) is not int or part < 0:
+        return jsonify(error='رقم الصفحة أو الجزء غير صالح'), 400
+    section = next((item for item in report.get('academic_sections', [])
+                    if item['page_number'] == page and (item.get('file_index') or 0) == part), None)
+    if not section:
+        return jsonify(error='لا يوجد تصنيف محفوظ لهذه الصفحة'), 404
+
+    if action == 'inspect' and section['excluded']:
+        from plagiarism_detector.citations.academic_sections import DEFAULT_EXCLUSIONS
+        from plagiarism_detector.reporting.report_builder import analyze_academic_document
+        selected = [item['text'] for item in report.get('segments', [])
+                    if item.get('page_number') == page and (item.get('file_index') or 0) == part]
+        if not selected:
+            return jsonify(error='لا يوجد نص محفوظ قابل للفحص في هذه الصفحة'), 422
+        raw = '\n\n'.join(selected)
+        settings = dict(report.get('settings_snapshot') or {})
+        settings.pop('academic_section_decision', None)
+        settings['academic_exclusions'] = dict.fromkeys(DEFAULT_EXCLUSIONS, False)
+        compared = analyze_academic_document(raw, [{'text': raw, 'page_number': page, 'file_index': part}], settings)
+        items = [{key: item.get(key) for key in ('text', 'matched_text', 'match_type', 'source_title', 'source_page')}
+                 for item in compared['segments'] if item.get('source_id') and item.get('status') != 'suppressed']
+        audit_service.record_event(action='report.excluded_section_inspected', category='review',
+                                   user=actor, object_type='report', object_id=report_id, report_id=report_id,
+                                   success=True, metadata={'page': page, 'file_index': part})
+        return jsonify(items=items, notice='مقارنة مستقلة مع المكتبة الحالية. النتيجة الرسمية محفوظة.')
+
+    if action not in ('include', 'exclude') or not section['needs_confirmation']:
+        return jsonify(error='هذا الإجراء مخصص لتصنيف صفحة تحتاج إلى مراجعة'), 400
+    if report.get('review_status') in ('final_accepted', 'rejected') or report.get('artifact_status') != 'draft':
+        return jsonify(error='إعادة التصنيف متاحة لتقارير المراجعة المفتوحة فقط'), 409
+
+    research_id = report.get('research_id')
+    if not research_id:
+        return jsonify(error='تتطلب إعادة التصنيف إتاحة الملفات الأصلية عبر مسار رفع الأبحاث'), 422
+    from app.repositories import batch_repo
+    from app.services.integrity_service import compute_stream_sha256
+    from app.services.scan_service import start_thesis_scan
+    from pathlib import Path
+    registered = batch_repo.get_research_files_ordered(research_id)
+    research = batch_repo.get_research(research_id)
+    if not research or research.get('report_id') != report_id:
+        return jsonify(error='أعد فتح أحدث إصدار للتقرير قبل إعادة التصنيف'), 409
+    by_path = {entry['file_path']: entry for entry in registered}
+    entries = report.get('files') or [
+        {'path': entry['file_path'], 'original_filename': entry['original_filename']}
+        for entry in registered
+    ]
+    if not entries:
+        return jsonify(error='الملفات الأصلية غير متاحة'), 422
+    for entry in entries:
+        original = by_path.get(entry.get('path'))
+        if (not original or not Path(entry['path']).is_file() or not original.get('file_hash')
+                or compute_stream_sha256(entry['path'])[0] != original['file_hash']):
+            return jsonify(error='تعذر التحقق من بصمة أحد الملفات الأصلية'), 409
+
+    decision = {'file_index': part, 'page_number': page, 'section': section['section'],
+                'excluded': action == 'exclude', 'report_id': report_id, 'reviewer': actor['username']}
+    task = start_thesis_scan(research_id, entries, report['title'], report['author'],
+                             requested_by=actor['username'], ocr_mode=report.get('ocr_mode'),
+                             section_decision=decision)
+    audit_service.record_event(action='report.section_reanalysis_requested', category='review', user=actor,
+                               object_type='report', object_id=report_id, report_id=report_id,
+                               success=True, metadata={**decision, 'task_id': task})
+    return jsonify(task_id=task, file_names=[entry['original_filename'] for entry in entries]), 202
 
 
 @report_bp.route('/api/reports/<report_id>/evidence', methods=['GET'])
@@ -88,7 +259,7 @@ def get_report_route(report_id):
 def get_report_evidence_route(report_id):
     """استرجاع شواهد التطابق المقسمة والمفلترة للتقرير (صلاحية report.view)."""
     # التحقق من الصلاحية والوصول للتقرير
-    summary = report_repo.get_report_summary(report_id)
+    summary = report_repo.get_report_scope(report_id)
     if not summary:
         return jsonify({'error': 'التقرير غير موجود'}), 404
 
@@ -236,7 +407,7 @@ def reviewer_evidence_dashboard(report_id):
 @require_permission(Permission.REPORT_VIEW)
 def get_report_sources_route(report_id):
     """استرجاع قائمة المصادر المرجعية المطابقة مع الترقيم والبحث (صلاحية report.view)."""
-    summary = report_repo.get_report_summary(report_id)
+    summary = report_repo.get_report_scope(report_id)
     if not summary:
         return jsonify({'error': 'التقرير غير موجود'}), 404
 
@@ -264,7 +435,7 @@ def get_report_sources_route(report_id):
 @require_permission(Permission.REPORT_VIEW)
 def get_report_page_evidence_route(report_id):
     """استرجاع نصوص وشواهد صفحة محددة فقط لعارض المستند عند الطلب (صلاحية report.view)."""
-    summary = report_repo.get_report_summary(report_id)
+    summary = report_repo.get_report_scope(report_id)
     if not summary:
         return jsonify({'error': 'التقرير غير موجود'}), 404
 

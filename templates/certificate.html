@@ -3,11 +3,11 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>شهادة نتيجة الفحص — {{ certificate.reference_number or certificate.report_id }}</title>
+    <title>شهادة نتيجة الفحص - {{ certificate.reference_number or certificate.report_id }}</title>
     <style>
         :root { --navy:#0b2d5c; --navy2:#123f78; --gold:#b88a35; --paper:#fffefa; }
         * { box-sizing:border-box; }
-        html, body { margin:0; min-height:100%; background:#dfe5ec; color:var(--navy); font-family:Tahoma,Arial,sans-serif; }
+        html, body { margin:0; min-height:100%; background:#dfe5ec; color:var(--navy); font-family:'Segoe UI',Tahoma,Arial,'Traditional Arabic',sans-serif; }
         .toolbar { direction:rtl; display:flex; justify-content:center; gap:10px; padding:12px; position:sticky; top:0; z-index:5; background:rgba(255,255,255,.96); border-bottom:1px solid #cbd5e1; }
         .toolbar button { border:0; border-radius:8px; padding:9px 20px; font:700 14px Tahoma,Arial,sans-serif; cursor:pointer; }
         .print { background:var(--navy); color:white; }
@@ -53,7 +53,7 @@
         <section class="content">
             <header class="header"><div class="academy">أكاديمية الشرطة<br>كلية الدراسات العليا</div><div class="logo-wrap"><img src="/static/logo.png" alt="شعار أكاديمية الشرطة"></div><div class="academy en">EGYPTIAN<br>POLICE ACADEMY</div></header>
             <h1>شهادة نتيجة فحص البحث العلمي</h1>
-            <div class="subtitle">نظام كشف الاستلال العلمي والاستشهادات</div>
+            <div class="subtitle">RAASID | راصد — المنظومة الإلكترونية لفحص التشابه النصي والاقتباس العلمي</div>
             <p class="intro">تشهد أكاديمية الشرطة بأن البحث العلمي المقدم بعنوان:</p>
             <div class="title-box">{{ certificate.title }}</div>
             <div class="identity">
@@ -63,12 +63,12 @@
             </div>
             <div class="results"><div class="results-title">نتائج الفحص</div><div class="result-grid">
                 <div class="result-item"><span>قرار الاعتماد</span><strong>{{ certificate.decision }}</strong></div>
-                <div class="result-item"><span>نسبة الاستلال</span><strong>{{ certificate.similarity_pct_display }}%</strong></div>
+                <div class="result-item"><span>نسبة التشابه النصي</span><strong>{{ certificate.similarity_pct_display }}%</strong></div>
                 <div class="result-item"><span>نسبة الأصالة</span><strong>{{ certificate.originality_pct_display }}%</strong></div>
                 <div class="result-item wide"><span>نتيجة الفحص:</span><strong>{{ certificate.review_result }} — اعتماد نهائي</strong></div>
             </div></div>
             <div class="signatures"><div><div class="signature-title">رئيس اللجنة المختصة</div><div class="signature-line">توقيع</div></div><div><div class="signature-title">أعضاء اللجنة المختصة</div><div class="members"><div class="signature-line">توقيع</div><div class="signature-line">توقيع</div><div class="signature-line">توقيع</div></div></div></div>
-            <footer class="footer"><div>الرقم المرجعي: <b>{{ certificate.reference_number or '—' }}</b><br>رقم الشهادة: <b>{{ certificate.certificate_number }}</b></div><div>صدرت هذه الشهادة بناءً على نتيجة الفحص والاعتماد النهائي المسجلين بالمنظومة.</div><div>معرف الشهادة<br><span class="fingerprint">{{ certificate.certificate_fingerprint }}</span></div></footer>
+            <footer class="footer"><div>الرقم المرجعي: <b>{{ certificate.reference_number or '—' }}</b><br>رقم الشهادة: <b>{{ certificate.certificate_number }}</b></div><div>صدرت هذه الشهادة بناءً على نتيجة الفحص والاعتماد النهائي المسجلين بمنظومة راصد.</div><div>معرف الشهادة<br><span class="fingerprint">{{ certificate.certificate_fingerprint }}</span></div></footer>
         </section>
     </main>
 </body>
