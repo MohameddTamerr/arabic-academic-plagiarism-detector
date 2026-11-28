@@ -32,6 +32,10 @@ The repository records a historical developer benchmark for similarity detection
 
 The small negative samples leave substantial uncertainty despite zero observed false positives. These results refer to the recorded developer benchmark. Institutional accuracy and v1 performance require their own measurements. AI-writing analysis is a separate experimental workflow. [Recorded benchmark](../ACADEMIC_VALIDATION_BENCHMARK_REPORT.json) · [Evaluation code](../../tools/academic_validation_benchmark.py)
 
+### Verification of the v1 implementation
+
+The source suite completed with 1,116 passed and 6 skipped tests. A headless Windows package run on a host reporting 31.7 GiB of RAM exercised native PDF, DOCX, scanned PDF with OCR, a two-file thesis, review, and backup/restore using generated fixtures. Five reports reopened after restart. The package records the executable SHA-256 and the workflow results in `PACKAGE_VERIFICATION.json`. These checks measure functional behavior on the test host. Memory and throughput acceptance for the physical 8 GB target remains pending.
+
 ## 4. Scalability and reproducibility
 
 The Windows deployment uses a local application service, SQLite and filesystem content storage. Disk-backed lexical retrieval and embedding reuse reduce the need to rebuild representations when the corpus grows. Candidate limits bound downstream matching. Filtered semantic search can still score many stored vectors, so candidate limits alone do not bound retrieval time.
